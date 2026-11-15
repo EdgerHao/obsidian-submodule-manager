@@ -13,7 +13,7 @@
  *   - 本插件完成子仓库操作后，若 obsidian-git 在运行则尝试触发其刷新（guarded 调用）。
  */
 
-const { Plugin, ItemView, Notice, PluginSettingTab, Setting } = require('obsidian');
+const { Plugin, ItemView, Notice, PluginSettingTab, Setting, Modal } = require('obsidian');
 const { execFile, spawn } = require('child_process');
 const fs = require('fs');
 const path = require('path');
@@ -95,6 +95,103 @@ function shortName(p) {
 	return parts[parts.length - 1] || p;
 }
 
+/* 解析根仓库 .gitmodules，建立 name ↔ path 映射
+ * （.git/modules 的目录名用的是 section name，可能与 path 不同：
+ *   如 name=phd-ch2 而 path=4-成果/博士论文/第二章-…）
+ */
+function parseDotGitmodules(text) {
+	const clean = text.replace(/^﻿/, '');
+	const list = [];
+	let cur = null;
+	for (const raw of clean.split('\n')) {
+		const line = raw.replace(/\r$/, '').trim();
+		const sm = line.match(/^\[submodule "(.+)"\]$/);
+		if (sm) {
+			cur = { name: sm[1], path: '', url: '' };
+			list.push(cur);
+			continue;
+		}
+		if (!cur) continue;
+		const kv = line.match(/^(path|url)\s*=\s*(.*)$/);
+		if (kv) cur[kv[1]] = kv[2].trim();
+	}
+	return list.filter((m) => m.path);
+}
+
+/* 递归收集 .git/modules 下所有子仓库 git 数据目录（含嵌套层级） */
+function findGitDirs(modulesRoot) {
+	const out = [];
+	const SKIP = new Set(['objects', 'refs', 'logs', 'hooks', 'info', 'branches']);
+	const walk = (dir) => {
+		let entries;
+		try {
+			entries = fs.readdirSync(dir, { withFileTypes: true });
+		} catch (e) {
+			return;
+		}
+		for (const ent of entries) {
+			if (!ent.isDirectory() || SKIP.has(ent.name)) continue;
+			const sub = path.join(dir, ent.name);
+			if (fs.existsSync(path.join(sub, 'HEAD')) && fs.existsSync(path.join(sub, 'config'))) {
+				out.push(sub);
+				walk(path.join(sub, 'modules')); // 嵌套子仓库的 gitdir 挂在其 modules/ 下
+				continue;
+			}
+			walk(sub);
+		}
+	};
+	walk(modulesRoot);
+	return out;
+}
+
+/* 定位某个子仓库路径对应的 git 数据目录（.git/modules 下）。
+ * 三级策略：
+ *  ① 挂载态：gitdir config 里的 core.worktree 是权威指向；
+ *  ② deinit 会删掉 core.worktree → 退回 .git/modules/<name>（name 来自根 .gitmodules）；
+ *  ③ 嵌套子仓库：从父 gitdir 的对象库读 HEAD:.gitmodules blob，取得子级 name 逐级下钻。 */
+function gitdirForPath(repoRoot, smPath, rootModules, gitBin) {
+	const bin = gitBin || 'git';
+	// ①
+	const abs = path.resolve(repoRoot, smPath);
+	for (const gd of findGitDirs(path.join(repoRoot, '.git', 'modules'))) {
+		try {
+			const cfg = fs.readFileSync(path.join(gd, 'config'), 'utf8');
+			const m = cfg.match(/worktree\s*=\s*(.+)/);
+			if (!m) continue;
+			if (path.resolve(gd, m[1].trim()) === abs) return gd;
+		} catch (e) {
+			/* 忽略无法解析的 config */
+		}
+	}
+	// ②
+	const mods = rootModules || [];
+	const top = mods
+		.filter((m) => smPath === m.path || smPath.startsWith(m.path + '/'))
+		.sort((a, b) => b.path.length - a.path.length)[0];
+	if (!top) return null;
+	let gd = path.join(repoRoot, '.git', 'modules', ...top.name.split('/'));
+	if (!fs.existsSync(path.join(gd, 'HEAD'))) return null;
+	if (smPath === top.path) return gd;
+	// ③
+	let rest = smPath.slice(top.path.length + 1);
+	while (rest) {
+		let blob = '';
+		try {
+			blob = require('child_process')
+				.execFileSync(bin, ['--git-dir', gd, 'show', 'HEAD:.gitmodules'], { encoding: 'utf8' })
+				.toString();
+		} catch (e) {
+			return null; // 父仓库对象库里没有 .gitmodules，无法继续下钻
+		}
+		const child = parseDotGitmodules(blob).find((m) => rest === m.path || rest.startsWith(m.path + '/'));
+		if (!child) return null;
+		gd = path.join(gd, 'modules', ...child.name.split('/'));
+		if (!fs.existsSync(path.join(gd, 'HEAD'))) return null;
+		rest = rest === child.path ? '' : rest.slice(child.path.length + 1);
+	}
+	return gd;
+}
+
 /* ---------------- 设置页 ---------------- */
 
 class SMSettingTab extends PluginSettingTab {
@@ -149,6 +246,33 @@ class SMSettingTab extends PluginSettingTab {
 	}
 }
 
+/* ---------------- 确认对话框（Obsidian 原生 Modal） ---------------- */
+
+class ConfirmModal extends Modal {
+	constructor(app, title, body, onOk, okLabel) {
+		super(app);
+		this.titleText = title;
+		this.bodyText = body;
+		this.onOk = onOk;
+		this.okLabel = okLabel || '确认';
+	}
+
+	onOpen() {
+		this.titleEl.setText(this.titleText);
+		this.contentEl.addClass('sm-confirm');
+		const p = this.contentEl.createEl('p', { text: this.bodyText });
+		p.style.whiteSpace = 'pre-wrap';
+		const btns = this.contentEl.createDiv({ cls: 'sm-modal-btns' });
+		btns.createEl('button', { text: '取消' }).onclick = () => this.close();
+		btns
+			.createEl('button', { text: this.okLabel, cls: 'mod-warning' })
+			.onclick = () => {
+				this.close();
+				this.onOk();
+			};
+	}
+}
+
 /* ---------------- 侧边栏视图 ---------------- */
 
 class SubmoduleManagerView extends ItemView {
@@ -157,6 +281,7 @@ class SubmoduleManagerView extends ItemView {
 		this.plugin = plugin;
 		this.rows = [];
 		this.repoRoot = null;
+		this.rootModules = []; // 根 .gitmodules 的 name/path/url 列表
 		this.error = null;
 		this.loading = false;
 		this.acting = null; // { op, path }
@@ -206,6 +331,11 @@ class SubmoduleManagerView extends ItemView {
 					this.error = 'git submodule status 失败：' + (r.err || '').slice(0, 300);
 				} else {
 					this.rows = parseStatus(r.out);
+					try {
+						this.rootModules = parseDotGitmodules(fs.readFileSync(path.join(root, '.gitmodules'), 'utf8'));
+					} catch (e) {
+						this.rootModules = [];
+					}
 					// 逐行补充明细（避免并发 git 风暴）
 					for (const row of this.rows) {
 						if (row.state === 'off') continue;
@@ -287,6 +417,22 @@ class SubmoduleManagerView extends ItemView {
 		for (const r of this.rows) this.renderRow(list, r);
 	}
 
+	/* 嵌套子仓库路由：根仓库的 submodule 命令不认识嵌套路径（如 龙虾工作区/openscreen），
+	 * 需进入最近的顶层子仓库目录执行，pathspec 用余下的相对路径 */
+	routeFor(smPath) {
+		const mods = this.rootModules || [];
+		if (mods.some((m) => m.path === smPath)) {
+			return { cwdAbs: this.repoRoot, pathspec: smPath };
+		}
+		const anc = mods
+			.filter((m) => smPath.startsWith(m.path + '/'))
+			.sort((a, b) => b.path.length - a.path.length)[0];
+		if (anc) {
+			return { cwdAbs: path.join(this.repoRoot, anc.path), pathspec: smPath.slice(anc.path.length + 1) };
+		}
+		return { cwdAbs: this.repoRoot, pathspec: smPath };
+	}
+
 	metaText(r) {
 		const bits = [r.path];
 		if (r.state !== 'off') {
@@ -324,6 +470,10 @@ class SubmoduleManagerView extends ItemView {
 		if (r.state === 'off') {
 			const b = actions.createEl('button', { text: '初始化并拉取', cls: 'mod-cta' });
 			b.onclick = () => this.act(r, 'init');
+			const bPurge = actions.createEl('button', { text: '深度移除' });
+			bPurge.title =
+				'该子仓库当前只剩 git 数据（.git/modules）；深度移除将其彻底删除以释放磁盘。父库记录保留，恢复需联网重新克隆';
+			bPurge.onclick = () => this.act(r, 'purge');
 		} else {
 			const bPull = actions.createEl('button', { text: '拉取更新' });
 			bPull.title = 'git pull --ff-only（在子仓库当前分支上快进）';
@@ -339,11 +489,17 @@ class SubmoduleManagerView extends ItemView {
 			const bOpen = actions.createEl('button', { text: '打开' });
 			bOpen.title = '在系统文件管理器中打开该目录';
 			bOpen.onclick = () => this.act(r, 'open');
+			const bPurge = actions.createEl('button', { text: '深度移除' });
+			bPurge.title =
+				'删除工作区 + git 数据（.git/modules），彻底释放磁盘；父库记录保留，随时可重新初始化（需联网重新克隆）';
+			bPurge.onclick = () => this.act(r, 'purge');
 		}
 	}
 
 	actLabel(op) {
-		return { init: '初始化并拉取', pull: '拉取更新', align: '对齐父库指针', hide: '隐藏', open: '打开文件夹' }[op] || op;
+		return (
+			{ init: '初始化并拉取', pull: '拉取更新', align: '对齐父库指针', hide: '隐藏', open: '打开文件夹', purge: '深度移除' }[op] || op
+		);
 	}
 
 	noticeErr(prefix, r) {
@@ -374,10 +530,11 @@ class SubmoduleManagerView extends ItemView {
 		try {
 			if (op === 'init') {
 				// 恢复与初始化同一条命令：git submodule update --init [--recursive] -- <path>
+				const route = this.routeFor(r.path);
 				const args = ['submodule', 'update', '--init'];
 				if (this.plugin.settings.recursiveInit) args.push('--recursive');
-				args.push('--', r.path);
-				const res = await git(args);
+				args.push('--', route.pathspec);
+				const res = await git(args, route.cwdAbs);
 				if (!res.ok) return this.noticeErr('初始化', res);
 				new Notice(`已初始化：${shortName(r.path)}`);
 
@@ -401,7 +558,8 @@ class SubmoduleManagerView extends ItemView {
 					new Notice(`${shortName(r.path)} 有 ${r.dirty} 条未提交改动，请先提交或处理后再对齐（已中止，避免丢失）。`, 6000);
 					return;
 				}
-				const res = await git(['submodule', 'update', '--', r.path]);
+				const routeA = this.routeFor(r.path);
+				const res = await git(['submodule', 'update', '--', routeA.pathspec], routeA.cwdAbs);
 				if (!res.ok) return this.noticeErr('对齐', res);
 				new Notice(`已对齐父库指针：${shortName(r.path)}`);
 			} else if (op === 'hide') {
@@ -410,12 +568,102 @@ class SubmoduleManagerView extends ItemView {
 					const st = await git(['-C', abs, 'stash', 'push', '-u', '-m', `${STASH_TAG} ${today}`]);
 					if (!st.ok) return this.noticeErr('暂存', st);
 				}
-				const res = await git(['submodule', 'deinit', '-f', '--', r.path]);
+				const routeH = this.routeFor(r.path);
+				const res = await git(['submodule', 'deinit', '-f', '--', routeH.pathspec], routeH.cwdAbs);
 				if (!res.ok) return this.noticeErr('隐藏', res);
 				try {
 					if (fs.existsSync(abs) && fs.readdirSync(abs).length === 0) fs.rmdirSync(abs);
 				} catch (e) { /* 空目录清理失败可忽略 */ }
 				new Notice(`已隐藏：${shortName(r.path)}（重新初始化即可恢复）`);
+			} else if (op === 'purge') {
+				/* 深度移除 = 隐藏(deinit) + 删除 .git/modules 下的 git 数据目录。
+				 * 父库侧的 .gitmodules 与 gitlink 锁定指针不动，面板仍显示"未初始化"，
+				 * 随时可重新初始化（需联网从远端重新克隆）。 */
+				const gd = gitdirForPath(root, r.path, this.rootModules, this.plugin.gitBinary());
+				if (!gd) {
+					new Notice('未找到该子仓库的 git 数据目录，可能已深度移除过，无需重复操作。', 6000);
+					return;
+				}
+				const gdc = (a) => this.plugin.git(a, gd);
+
+				// 安全检查 ①：git 数据里有任何 stash（含隐藏前自动暂存的 ob-hide）→ 拒绝
+				const stash = await gdc(['stash', 'list']);
+				if (stash.ok && stash.out) {
+					new Notice(
+						`${shortName(r.path)} 的 git 数据里有 stash 暂存记录（可能是隐藏前自动暂存的改动），深度移除会永久丢失。请先"初始化并拉取"恢复并处理后再深度移除。`,
+						10000
+					);
+					return;
+				}
+				// 安全检查 ②：工作区有未提交改动 → 拒绝
+				if (r.state !== 'off' && r.dirty > 0) {
+					new Notice(`${shortName(r.path)} 有 ${r.dirty} 条未提交改动，深度移除会永久丢失。请先提交并推送后再操作。`, 10000);
+					return;
+				}
+				// 安全检查 ③：当前 HEAD 必须已在某个远端分支上（否则本地独有提交会被永久删除）
+				const headRes = await gdc(['rev-parse', 'HEAD']);
+				if (!headRes.ok || !headRes.out) {
+					new Notice('无法读取该子仓库的 HEAD，为安全起见拒绝深度移除。', 8000);
+					return;
+				}
+				const contains = await gdc(['branch', '-r', '--contains', headRes.out]);
+				if (!contains.ok || !contains.out) {
+					new Notice(
+						`当前 HEAD（${shortSha(headRes.out)}）不在任何远端分支上——本地独有的提交会被永久删除，已拒绝。请先推送再深度移除。`,
+						10000
+					);
+					return;
+				}
+
+				const nested = findGitDirs(path.join(gd, 'modules'));
+				const relGd = path.relative(path.join(root, '.git'), gd).split(path.sep).join('/');
+				const self = this;
+				new ConfirmModal(
+					this.app,
+					'深度移除子仓库',
+					`将删除 ${r.path} 的 git 数据目录：\n.git/${relGd}` +
+						(nested.length ? `\n\n注意：其中还嵌套着 ${nested.length} 个子仓库的 git 数据，将一并删除。` : '') +
+						`\n\n父仓库中的记录（.gitmodules 与锁定指针）保持不变，面板仍会显示"未初始化"，随时可重新初始化拉取。\n恢复需要联网从远端重新克隆（私有 Gitea 需 Tailscale 在线）。` +
+						`\n\n已通过安全检查：无 stash 暂存、当前 HEAD 在远端分支上。`,
+					async () => {
+						self.acting = { op: 'purge', path: r.path };
+						self.render();
+						try {
+							if (r.state !== 'off') {
+								const routeP = self.routeFor(r.path);
+								const res = await self.plugin.git(['submodule', 'deinit', '-f', '--', routeP.pathspec], routeP.cwdAbs);
+								if (!res.ok) {
+									self.noticeErr('隐藏（深度移除前置步骤）', res);
+									return;
+								}
+							}
+							try {
+								fs.rmSync(gd, { recursive: true, force: true });
+							} catch (e) {
+								new Notice('删除 git 数据目录失败：' + String((e && e.message) || e), 8000);
+								return;
+							}
+							try {
+								const abs2 = path.join(root, r.path);
+								if (fs.existsSync(abs2) && fs.readdirSync(abs2).length === 0) fs.rmdirSync(abs2);
+							} catch (e) {
+								/* 空目录清理失败可忽略 */
+							}
+							new Notice(`已深度移除：${shortName(r.path)}（磁盘空间已释放，恢复需联网重新克隆）`, 6000);
+						} finally {
+							self.acting = null;
+						}
+						await self.refresh();
+						try {
+							const og = self.app.plugins && self.app.plugins.plugins && self.app.plugins.plugins['obsidian-git'];
+							if (og && typeof og.refresh === 'function') og.refresh();
+						} catch (e) {
+							/* 联动失败不影响主流程 */
+						}
+					},
+					'确认深度移除'
+				).open();
+				return; // 后续收尾由 Modal 回调自行完成
 			} else if (op === 'open') {
 				if (!fs.existsSync(abs)) {
 					new Notice('目录不存在（未初始化），先初始化再打开。');

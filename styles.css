@@ -151,6 +151,13 @@
 	pointer-events: none;
 }
 
+.sm-modal-btns {
+	display: flex;
+	gap: 8px;
+	justify-content: flex-end;
+	margin-top: 12px;
+}
+
 .sm-empty {
 	color: var(--text-muted);
 	padding: 24px 8px;
