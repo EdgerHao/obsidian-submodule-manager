@@ -1,0 +1,45 @@
+# Submodule Manager（子仓库管理）
+
+在 Obsidian **右侧边栏**直观管理 git 子仓库（submodule），替代弹窗式的摘除/恢复脚本。
+
+## 功能
+
+- **状态总览**：每个子仓库一行，状态徽章（已挂载 / 未初始化 / 指针漂移 / 未提交 N 条）+ 分支、文件数、本地与父库指针对比；
+- **初始化并拉取**：全新克隆父仓库后，逐个（或一键全部）初始化指定子仓库并拉取到父库锁定的提交，支持递归嵌套子仓库；
+- **拉取更新**：在子仓库当前分支上 `git pull --ff-only`；
+- **隐藏 / 恢复**：`git submodule deinit` 释放磁盘、停止 Obsidian 索引；有未提交改动时自动 `stash`（标记 `ob-hide`），恢复后自动 `stash pop` 还原，数据不丢；
+- **对齐父库指针**：把漂移的子仓库工作区切回父库记录的提交（有未提交改动时拒绝执行，防丢数据）；
+- **打开文件夹**：系统文件管理器直达。
+
+## 与 obsidian-git 插件的配合（可选，互不依赖）
+
+- 本插件监听 obsidian-git 广播的 `obsidian-git:head-change` / `obsidian-git:refs-changed` / `obsidian-git:refreshed` 事件，它 pull / commit 之后面板自动刷新（可在设置关闭）；
+- 本插件完成子仓库操作后，若 obsidian-git 在运行会尝试触发其刷新；
+- 提示：obsidian-git 自带 `Update submodules`（父库 pull 时连带 `--recurse-submodules`）与 `submoduleRecurseCheckout` 设置，与本插件功能互补，按需开启。
+
+## 安装
+
+**适用条件**：桌面端；当前库本身是 git 仓库且仓库根有 `.gitmodules`。
+
+1. 手动安装：把 `manifest.json`、`main.js`、`styles.css` 三个文件复制到 `<库>/.obsidian/plugins/submodule-manager/`，重启后在「第三方插件」中启用；
+2. BRAT（推荐给别人用）：把本仓库推到 GitHub 后，在 BRAT 中添加 `EdgerHao/obsidian-submodule-manager`。
+
+## 可复用性设计
+
+- 不依赖任何绝对路径、外部脚本、Python 或其它插件；
+- 仓库根通过 `git rev-parse --show-toplevel` 从当前库路径自动向上探测；
+- 子仓库清单直接来自 `git submodule status --recursive`，任何人装到自己的多子仓库 OB 库即可使用；
+- 纯本地执行 git 命令，无网络请求、无遥测。
+
+## 设置项
+
+| 设置 | 默认 | 说明 |
+|---|---|---|
+| git 可执行文件路径 | `git` | 与 obsidian-git 用同一个 git 即可 |
+| 初始化时递归嵌套子仓库 | 开 | 嵌套子仓库一并拉取 |
+| 恢复时自动还原隐藏前的暂存 | 开 | ob-hide stash 自动 pop |
+| obsidian-git 操作后自动刷新 | 开 | 事件联动，未装该插件时无副作用 |
+
+## 开发
+
+单文件纯 JavaScript（无需构建）。源码即 `main.js`，改完复制三个文件到库内插件目录并重载即可。

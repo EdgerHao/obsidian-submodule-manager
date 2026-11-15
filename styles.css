@@ -1,0 +1,159 @@
+/* Submodule Manager 侧边栏样式 */
+
+.submodule-manager {
+	padding: 10px 12px;
+	user-select: text;
+}
+
+.sm-header {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	margin-bottom: 2px;
+}
+
+.sm-title {
+	font-weight: 700;
+	flex: 1;
+}
+
+.sm-refresh {
+	font-size: 16px;
+	line-height: 1;
+	background: none;
+	border: none;
+	box-shadow: none;
+	cursor: pointer;
+	color: var(--text-muted);
+	padding: 2px 4px;
+}
+
+.submodule-manager.is-loading .sm-refresh {
+	animation: sm-spin 1s linear infinite;
+}
+
+@keyframes sm-spin {
+	from { transform: rotate(0deg); }
+	to { transform: rotate(360deg); }
+}
+
+.sm-sub {
+	color: var(--text-muted);
+	font-size: 11px;
+	margin-bottom: 8px;
+	word-break: break-all;
+}
+
+.sm-summary {
+	font-size: 12px;
+	color: var(--text-normal);
+	margin-bottom: 8px;
+}
+
+.sm-toolbar {
+	display: flex;
+	gap: 6px;
+	margin-bottom: 8px;
+}
+
+.sm-acting-bar {
+	font-size: 12px;
+	color: var(--text-warning, #d99f1d);
+	background: rgba(217, 159, 29, 0.08);
+	border-radius: 6px;
+	padding: 4px 8px;
+	margin-bottom: 8px;
+	word-break: break-all;
+}
+
+.sm-list {
+	display: flex;
+	flex-direction: column;
+	gap: 8px;
+}
+
+.sm-row {
+	border: 1px solid var(--background-modifier-border);
+	border-radius: 8px;
+	padding: 7px 9px;
+	background: var(--background-primary-alt);
+}
+
+.sm-row-top {
+	display: flex;
+	align-items: center;
+	gap: 6px;
+}
+
+.sm-name {
+	font-weight: 600;
+	flex: 1;
+	overflow-wrap: anywhere;
+}
+
+.sm-chips {
+	display: flex;
+	gap: 4px;
+	flex-shrink: 0;
+}
+
+.sm-chip {
+	font-size: 10.5px;
+	line-height: 1;
+	padding: 3px 8px;
+	border-radius: 9px;
+	white-space: nowrap;
+}
+
+.sm-chip.is-ok {
+	background: rgba(68, 163, 90, 0.18);
+	color: var(--text-success, #44a35a);
+}
+
+.sm-chip.is-off {
+	background: var(--background-modifier-hover);
+	color: var(--text-muted);
+}
+
+.sm-chip.is-drift {
+	background: rgba(217, 159, 29, 0.18);
+	color: var(--text-warning, #d99f1d);
+	cursor: help;
+}
+
+.sm-chip.is-dirty {
+	background: rgba(213, 89, 86, 0.16);
+	color: var(--text-error, #d55956);
+}
+
+.sm-meta {
+	color: var(--text-muted);
+	font-size: 11px;
+	margin-top: 3px;
+	word-break: break-all;
+}
+
+.sm-actions {
+	display: flex;
+	gap: 4px;
+	margin-top: 6px;
+	flex-wrap: wrap;
+}
+
+.sm-actions button {
+	font-size: 11px;
+	padding: 2px 9px;
+	height: auto;
+}
+
+.submodule-manager.is-acting .sm-actions button {
+	opacity: 0.45;
+	pointer-events: none;
+}
+
+.sm-empty {
+	color: var(--text-muted);
+	padding: 24px 8px;
+	text-align: center;
+	word-break: break-all;
+}
