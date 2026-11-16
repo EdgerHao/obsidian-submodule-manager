@@ -338,7 +338,17 @@ class SubmoduleManagerView extends ItemView {
 					}
 					// 逐行补充明细（避免并发 git 风暴）
 					for (const row of this.rows) {
-						if (row.state === 'off') continue;
+						if (row.state === 'off') {
+							/* 区分两种"-"态：
+							 * local  = 已隐藏：.git/modules 数据还在且含锁定提交 → 离线可恢复（取消隐藏）
+							 * remote = 未初始化/已深度移除：本地无数据 → 需联网克隆 */
+							const gd = gitdirForPath(root, row.path, this.rootModules, this.plugin.gitBinary());
+							const chk = gd
+								? await this.plugin.git(['--git-dir', gd, 'cat-file', '-e', row.sha + '^{commit}'])
+								: { ok: false };
+							row.offKind = chk.ok ? 'local' : 'remote';
+							continue;
+						}
 						const abs = path.join(root, row.path);
 						const b = await this.plugin.git(['-C', abs, 'rev-parse', '--abbrev-ref', 'HEAD'], root);
 						row.branch = b.ok ? b.out : '?';
@@ -388,17 +398,22 @@ class SubmoduleManagerView extends ItemView {
 
 		/* 汇总 + 工具条 */
 		const mounted = this.rows.filter((r) => r.state !== 'off');
-		const off = this.rows.filter((r) => r.state === 'off');
+		const offLocal = this.rows.filter((r) => r.state === 'off' && r.offKind === 'local');
+		const offRemote = this.rows.filter((r) => r.state === 'off' && r.offKind !== 'local');
+		const off = [...offLocal, ...offRemote];
 		const drift = this.rows.filter((r) => r.state === 'drift');
 		el.createDiv({
 			cls: 'sm-summary',
-			text: `共 ${this.rows.length} 个：挂载 ${mounted.length} · 未初始化/已摘除 ${off.length} · 指针漂移 ${drift.length}`,
+			text: `共 ${this.rows.length} 个：挂载 ${mounted.length} · 已隐藏 ${offLocal.length} · 未初始化 ${offRemote.length} · 指针漂移 ${drift.length}`,
 		});
 
 		const toolbar = el.createDiv({ cls: 'sm-toolbar' });
 		if (off.length > 1) {
-			const bAll = toolbar.createEl('button', { text: '全部初始化', cls: 'mod-cta' });
-			bAll.title = '依次初始化并拉取所有未初始化的子仓库';
+			const bAll = toolbar.createEl('button', {
+				text: offRemote.length > 0 ? '全部初始化' : '全部取消隐藏',
+				cls: 'mod-cta',
+			});
+			bAll.title = '依次恢复所有未挂载的子仓库（本地优先，需联网的会走远端克隆）';
 			bAll.onclick = () => this.actAll(off, 'init');
 		}
 
@@ -443,8 +458,10 @@ class SubmoduleManagerView extends ItemView {
 			if (r.state === 'drift' && r.pinned) {
 				bits.push(`本地 ${shortSha(r.sha)} ≠ 父库 ${shortSha(r.pinned)}`);
 			}
+		} else if (r.offKind === 'local') {
+			bits.push(`git 数据仍在本地，离线即可恢复 · 父库记录 ${shortSha(r.sha)}`);
 		} else {
-			bits.push(`父库记录 ${shortSha(r.sha)}，尚未拉取`);
+			bits.push(`父库记录 ${shortSha(r.sha)}，需联网从远端拉取`);
 		}
 		return bits.join(' · ');
 	}
@@ -455,7 +472,18 @@ class SubmoduleManagerView extends ItemView {
 		top.createDiv({ cls: 'sm-name', text: shortName(r.path) });
 		const chips = top.createDiv({ cls: 'sm-chips' });
 		if (r.state === 'ok') chips.createSpan({ cls: 'sm-chip is-ok', text: '已挂载' });
-		if (r.state === 'off') chips.createSpan({ cls: 'sm-chip is-off', text: '未初始化' });
+		if (r.state === 'off' && r.offKind === 'local')
+			chips.createSpan({
+				cls: 'sm-chip is-hidden',
+				text: '已隐藏',
+				attr: { title: '工作区已摘除，git 数据仍在本地——离线即可恢复' },
+			});
+		if (r.state === 'off' && r.offKind !== 'local')
+			chips.createSpan({
+				cls: 'sm-chip is-off',
+				text: '未初始化',
+				attr: { title: '本地无 git 数据，恢复需联网从远端克隆' },
+			});
 		if (r.state === 'drift')
 			chips.createSpan({
 				cls: 'sm-chip is-drift',
@@ -468,12 +496,18 @@ class SubmoduleManagerView extends ItemView {
 
 		const actions = row.createDiv({ cls: 'sm-actions' });
 		if (r.state === 'off') {
-			const b = actions.createEl('button', { text: '初始化并拉取', cls: 'mod-cta' });
+			const isLocal = r.offKind === 'local';
+			const b = actions.createEl('button', { text: isLocal ? '取消隐藏' : '初始化并拉取', cls: 'mod-cta' });
+			b.title = isLocal
+				? 'git submodule update --init：从本地保留的 git 数据直接恢复工作区，无需联网'
+				: 'git submodule update --init：从远端克隆并检出父库锁定的提交';
 			b.onclick = () => this.act(r, 'init');
-			const bPurge = actions.createEl('button', { text: '深度移除' });
-			bPurge.title =
-				'该子仓库当前只剩 git 数据（.git/modules）；深度移除将其彻底删除以释放磁盘。父库记录保留，恢复需联网重新克隆';
-			bPurge.onclick = () => this.act(r, 'purge');
+			if (isLocal) {
+				const bPurge = actions.createEl('button', { text: '深度移除' });
+				bPurge.title =
+					'该子仓库当前只剩 git 数据（.git/modules）；深度移除将其彻底删除以释放磁盘。父库记录保留，之后再恢复需联网重新克隆';
+				bPurge.onclick = () => this.act(r, 'purge');
+			}
 		} else {
 			const bPull = actions.createEl('button', { text: '拉取更新' });
 			bPull.title = 'git pull --ff-only（在子仓库当前分支上快进）';
@@ -498,7 +532,7 @@ class SubmoduleManagerView extends ItemView {
 
 	actLabel(op) {
 		return (
-			{ init: '初始化并拉取', pull: '拉取更新', align: '对齐父库指针', hide: '隐藏', open: '打开文件夹', purge: '深度移除' }[op] || op
+			{ init: '恢复挂载', pull: '拉取更新', align: '对齐父库指针', hide: '隐藏', open: '打开文件夹', purge: '深度移除' }[op] || op
 		);
 	}
 
@@ -535,8 +569,10 @@ class SubmoduleManagerView extends ItemView {
 				if (this.plugin.settings.recursiveInit) args.push('--recursive');
 				args.push('--', route.pathspec);
 				const res = await git(args, route.cwdAbs);
-				if (!res.ok) return this.noticeErr('初始化', res);
-				new Notice(`已初始化：${shortName(r.path)}`);
+				if (!res.ok) return this.noticeErr(r.offKind === 'local' ? '取消隐藏' : '初始化', res);
+				new Notice(
+					r.offKind === 'local' ? `已取消隐藏：${shortName(r.path)}（本地恢复，未联网）` : `已初始化并拉取：${shortName(r.path)}`
+				);
 
 				// 恢复 stash（若隐藏前自动暂存过）
 				if (this.plugin.settings.autoPopOnRestore) {
@@ -584,7 +620,8 @@ class SubmoduleManagerView extends ItemView {
 					new Notice('未找到该子仓库的 git 数据目录，可能已深度移除过，无需重复操作。', 6000);
 					return;
 				}
-				const gdc = (a) => this.plugin.git(a, gd);
+				// 显式 --git-dir 指向子仓库 git 数据目录（不依赖 cwd 解析）
+				const gdc = (a) => this.plugin.git(['--git-dir', gd, ...a]);
 
 				// 安全检查 ①：git 数据里有任何 stash（含隐藏前自动暂存的 ob-hide）→ 拒绝
 				const stash = await gdc(['stash', 'list']);

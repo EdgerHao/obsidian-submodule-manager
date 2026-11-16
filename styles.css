@@ -115,6 +115,12 @@
 	color: var(--text-muted);
 }
 
+.sm-chip.is-hidden {
+	background: rgba(90, 140, 215, 0.16);
+	color: var(--text-accent, #7aa2f7);
+	cursor: help;
+}
+
 .sm-chip.is-drift {
 	background: rgba(217, 159, 29, 0.18);
 	color: var(--text-warning, #d99f1d);
