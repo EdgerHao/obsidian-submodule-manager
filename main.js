@@ -4,8 +4,7 @@
  * Submodule Manager — 在 Obsidian 侧边栏管理 git 子仓库
  *
  * 纯本地插件：通过 child_process 调用 git，不依赖任何外部脚本 / Python / 绝对路径。
- * 仓库根从当前库路径自动探测（git rev-parse --show-toplevel 向上查找），
- * 因此任何人把这个插件装到"本身是 git 仓库且含 .gitmodules"的库里即可使用。
+ * 可在宝库根初始化本机仓库、原地关联成果目录并引导首次推送。
  *
  * 与 obsidian-git 插件的联动（可选，两者互不依赖）：
  *   - 监听其广播的 workspace 事件 obsidian-git:head-change / refs-changed / refreshed，
@@ -50,17 +49,18 @@ const OPEN_APPS = {
 
 /* ---------------- git 执行封装 ---------------- */
 
-function runGit(bin, args, cwd) {
+function runGit(bin, args, cwd, options = {}) {
 	return new Promise((resolve) => {
 		execFile(
 			bin,
 			args,
-			{ cwd, maxBuffer: 50 * 1024 * 1024, windowsHide: true, encoding: 'utf8', timeout: 0 },
+			{ cwd, maxBuffer: 50 * 1024 * 1024, windowsHide: true, encoding: 'utf8', timeout: 0, ...options },
 			(err, stdout, stderr) => {
 				resolve({
 					ok: !err,
-					out: (stdout || '').trim(),
-					err: ((stderr || '') || (err ? String(err.message || err) : '')).trim(),
+					code: err ? err.code : 0,
+					out: (stdout || '').replace(/\r?\n$/, ''),
+					err: redactGit(stderr || (err ? err.message : '')).trim(),
 				});
 			}
 		);
@@ -123,7 +123,7 @@ function shortName(p) {
 function normalizeRepoUrl(raw) {
 	if (!raw) return '';
 	let s = String(raw).trim();
-	if (!s) return '';
+	if (!s || /[?#]/.test(s)) return '';
 	if (/^file:\/\//i.test(s)) return '';
 	// 本地绝对/相对路径（含 Windows 盘符），不是远程仓库
 	if (/^(\/|~|\.\.?\/|[A-Za-z]:[\\/])/.test(s)) return '';
@@ -550,9 +550,865 @@ class BranchPickModal extends Modal {
 	}
 }
 
+/* ---------------- 建仓与远端向导：Git 操作 ---------------- */
+
+function redactGit(s) {
+	return String(s || '').replace(/((?:https?|ssh):\/\/)[^\s/]*@/gi, '$1***@')
+		.replace(/([?&](?:token|access_token|password)=)[^&\s]+/gi, '$1***')
+		.replace(/\b(?:github_pat_|gh[pousr]_)[\w-]+/g, '***')
+		.replace(/(authorization:\s*(?:basic|bearer)\s+)\S+/gi, '$1***');
+}
+function ensure(ok, msg) {
+	if (!ok) throw new Error(msg);
+}
+const splitZero = (s) => s.split('\0').filter(Boolean);
+const splitLines = (s) => s.split(/\r?\n/).filter(Boolean);
+const setupIgnore = ['.DS_Store', '.env', '.env.*', '*.pem', '*.key', '.obsidian/', '.trash/'];
+const isLocalSource = (url) => /^\.\/\.git\/sm-sources\/sm-[a-f0-9]+\.git$/.test(url);
+const statMaybe = (file) => fs.lstatSync(file, { throwIfNoEntry: false });
+
+function validateFolder(base, rel) {
+	const parts = rel.split('/');
+	ensure(rel && !/^[/-]|[\\:\x00-\x1f"]/.test(rel) && rel.trim() === rel &&
+		parts.every((s) => s && s !== '.' && s !== '..' && !/^\.git$/i.test(s)),
+		'请选择宝库内的普通子目录，不能选择根目录、Git 数据目录或越界路径。');
+	let dir = base;
+	for (const p of parts) {
+		dir = path.join(dir, p);
+		ensure(statMaybe(dir)?.isDirectory(), '请选择真实目录，不支持符号链接。');
+	}
+	ensure(!path.relative(fs.realpathSync(base), fs.realpathSync(dir)).startsWith('..'), '目录超出宝库范围。');
+	return dir;
+}
+
+async function checkTree(dir, top = true) {
+	for (const file of await fs.promises.readdir(dir, { withFileTypes: true })) {
+		if (file.name.toLowerCase() === '.git') {
+			ensure(top, '目录内已有嵌套仓库，请选择其他文件夹。');
+		} else if (file.isDirectory()) await checkTree(path.join(dir, file.name), false);
+	}
+}
+
+function addExcludes(dir, ignored = []) {
+	const info = path.join(dir, '.git', 'info');
+	fs.mkdirSync(info, { recursive: true });
+	const dest = path.join(info, 'exclude');
+	ensure(statMaybe(info).isDirectory() && (!statMaybe(dest) || statMaybe(dest).isFile()), '忽略规则路径异常。');
+	const extra = ignored.map((file) => '/' + file.replace(/[\\*?[\] ]/g, '\\$&'));
+	fs.appendFileSync(dest, '\n# Submodule Manager\n' + [...setupIgnore, ...extra].join('\n') + '\n');
+}
+
+function gitFailure(r) {
+	const msg = r.err || '';
+	if (/authentication|permission denied|could not read (username|password)|403|401|access denied/i.test(msg))
+		return '认证失败或没有权限。请重新授权，检查账号、凭据和写入权限。';
+	if (/non-fast-forward|fetch first|protected branch|remote rejected|pre-receive/i.test(msg))
+		return '远端拒绝了推送。请查看远端提交或分支保护规则，或另选空仓库。';
+	if (/certificate|ssl|timed out|resolve host|connect to|unreachable|network|host key/i.test(msg))
+		return '无法连接。请核对地址、内网或 VPN、证书及 SSH 主机指纹。';
+	return '操作未完成。请检查仓库地址、账号权限及网络连接后重试。';
+}
+
+class SetupGit {
+	constructor(bin, base) {
+		this.bin = bin;
+		this.base = fs.realpathSync(base);
+	}
+	run(dir, args, env = {}, timeout = 0) {
+		return runGit(this.bin, ['--literal-pathspecs', '-c', 'core.quotePath=false', ...args], dir,
+			{ env: { ...process.env, GIT_TERMINAL_PROMPT: '0', LC_ALL: 'C', ...env }, timeout });
+	}
+	async read(dir, args, env) {
+		const r = await this.run(dir, args, env);
+		ensure(r.ok, 'Git ' + args[0] + ' 失败。' + redactGit(r.err).slice(0, 300));
+		return r.out;
+	}
+	async optional(dir, args) {
+		const r = await this.run(dir, args);
+		ensure(r.ok || r.code === 1, '无法读取 ' + args[0] + '，请检查仓库。');
+		return r.ok ? r.out : '';
+	}
+	async location() {
+		if (!(await this.run(this.base, ['--version'])).ok)
+			return { kind: 'missing', message: '未能运行 Git。请安装 Git 或检查可执行文件路径。' };
+		const r = await this.run(this.base, ['rev-parse', '--show-toplevel']);
+		if (!r.ok) {
+			if (/not a git repository/i.test(r.err) && !statMaybe(path.join(this.base, '.git')))
+				return { kind: 'plain', message: '当前宝库还没有启用 Git，可以先在本机建立版本记录。' };
+			throw new Error('Git 无法读取当前宝库。请检查目录权限和已有 Git 配置。');
+		}
+		const root = fs.realpathSync(r.out);
+		if (root !== this.base) return { kind: 'outer', message: '已停止操作。宝库位于上层仓库中，请打开实际仓库根目录或使用独立宝库。\n' + root };
+		return { kind: 'repo', root };
+	}
+	async root(dir) {
+		const actual = await this.read(dir, ['rev-parse', '--show-toplevel']);
+		ensure(fs.realpathSync(actual) === fs.realpathSync(dir), '仓库位置已变，请刷新后重试。');
+	}
+	head(dir) {
+		return this.optional(dir, ['rev-parse', '--verify', '--quiet', 'HEAD']);
+	}
+	async identity(dir) {
+		const name = await this.optional(dir, ['config', '--get', 'user.name']);
+		const email = await this.optional(dir, ['config', '--get', 'user.email']);
+		return name && email ? { name, email } : null;
+	}
+	async setIdentity(dir, who) {
+		if (await this.identity(dir)) return;
+		ensure(who && who.name.trim() && who.email.includes('@') && !/[\r\n<>]/.test(who.name + who.email),
+			'请填写提交姓名和邮箱。');
+		await this.read(dir, ['config', '--local', 'user.name', who.name.trim()]);
+		await this.read(dir, ['config', '--local', 'user.email', who.email.trim()]);
+	}
+	async initParent(who, msg) {
+		const state = await this.location();
+		ensure(['plain', 'repo'].includes(state.kind), state.message);
+		if (state.kind === 'plain') {
+			await this.read(this.base, ['init']);
+			addExcludes(this.base);
+		}
+		await this.root(this.base);
+		await this.setIdentity(this.base, who);
+		if (!(await this.head(this.base)))
+			await this.read(this.base, ['commit', '--only', '--allow-empty', '-m', msg || '初始化宝库']);
+	}
+
+	async cleanParent(dir, rel) {
+		await this.root(dir);
+		const parentHead = await this.head(dir);
+		ensure(parentHead, '请先创建父库首次提交。');
+		ensure(await this.optional(dir, ['symbolic-ref', '-q', 'HEAD']), '父库未在工作分支上，请先切回分支。');
+		const gd = await this.read(dir, ['rev-parse', '--absolute-git-dir']);
+		ensure(!['MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'rebase-merge', 'rebase-apply', 'index.lock']
+			.some((file) => statMaybe(path.join(gd, file))) && !(await this.read(dir, ['ls-files', '-u'])),
+			'父库有冲突或其他 Git 操作正在进行，请处理后重试。');
+		const gm = statMaybe(path.join(dir, '.gitmodules'));
+		ensure(!gm || gm.isFile(), '.gitmodules 必须是普通文件。');
+		ensure(!(await this.read(dir, ['status', '--porcelain', '--ignored', '--', '.gitmodules'])),
+			'.gitmodules 存在改动或被忽略。请先单独处理后再试。');
+		ensure(!(await this.read(dir, ['diff', '--cached', '--name-only', '--', rel])),
+			'此目录或子库指针已有暂存改动，请先提交或取消暂存。其他项目无需处理。');
+		return { gd, parentHead };
+	}
+
+	async preview(rel) {
+		const dir = validateFolder(this.base, rel);
+		const { parentHead } = await this.cleanParent(this.base, rel);
+		ensure(statMaybe(path.join(this.base, '.git')).isDirectory(), '本机来源需要独立宝库，暂不支持链接工作树。');
+		for (const m of await this.modules(this.base, 'HEAD')) {
+			if (m.rel === rel) return { registered: true, rel };
+			ensure(!rel.startsWith(m.rel + '/') && !m.rel.startsWith(rel + '/'), '与现有子仓库重叠，请换一个目录。');
+		}
+		for (let p = path.dirname(dir); p !== this.base; p = path.dirname(p))
+			ensure(!statMaybe(path.join(p, '.git')), '目录已在另一个仓库内。');
+		const tracked = splitZero(await this.read(this.base, ['ls-files', '-z', '--', rel]));
+		ensure(!tracked.includes(rel), '目标已被父库登记，请先处理已有的子模块记录。');
+		const data = statMaybe(path.join(dir, '.git'));
+		ensure(!statMaybe(path.join(dir, '.gitmodules')), '目录中已有 .gitmodules，请检查是否包含嵌套仓库。');
+		if (data) {
+			ensure(data.isDirectory() || data.isFile(), '不能复用链接的 Git 目录。');
+			await this.root(dir);
+			const gd = await this.read(dir, ['rev-parse', '--absolute-git-dir']);
+			ensure(data.isDirectory() || path.dirname(gd) === path.join(this.base, '.git', 'modules'), '不支持外部 Git 目录或链接工作树。');
+			const sha = await this.head(dir);
+			ensure(await this.optional(dir, ['symbolic-ref', '-q', 'HEAD']), '已有仓库处于分离状态，请先切回分支。');
+			if (sha) {
+				ensure(!(await this.read(dir, ['status', '--porcelain'])), '已有独立仓库含未提交内容，请先提交或整理。');
+				return { rel, parentHead, tracked, sha, existing: true,
+					files: splitZero(await this.read(dir, ['ls-files', '-z'])),
+					ignored: splitZero(await this.read(dir, ['ls-files', '-z', '-oi', '--exclude-standard'])) };
+			}
+			ensure(data.isDirectory() && !(await this.read(dir, ['ls-files'])), '请先在已有仓库完成首次提交。');
+		}
+		await checkTree(dir);
+		const list = async (mode) => {
+			const args = ['ls-files', '-z', mode, '--exclude-standard'];
+			const out = data ? await this.read(dir, args) : await this.read(this.base, [...args, '--', rel]);
+			return splitZero(out).map((f) => data ? f : f.slice(rel.length + 1));
+		};
+		const ignored = await list('-oi');
+		const files = [];
+		const versions = [];
+		const candidates = new Set([...tracked.map((f) => f.slice(rel.length + 1)), ...await list('-o')]);
+		for (const f of candidates) {
+			const st = await fs.promises.lstat(path.join(dir, f)).catch((e) => {
+				if (e.code !== 'ENOENT') throw e;
+			});
+			ensure(st && !st.isDirectory(), '原有跟踪文件已删除或变为目录，请先处理父库中的删除。');
+			if (/(^|\/)(\.DS_Store|\.env(?:\..*)?|[^/]*\.(pem|key)|\.obsidian|\.trash)(\/|$)/i.test(f)) ignored.push(f);
+			else {
+				files.push(f);
+				versions.push([st.size, st.mtimeMs, st.ctimeMs]);
+			}
+		}
+		ensure(![...files, ...ignored].some((f) => /[\r\n]/.test(f)), '请先重命名带换行符的文件。');
+		return { rel, parentHead, tracked, files, versions, ignored, existing: !!data };
+	}
+
+	// 只在独立索引构造父库提交，真实索引最后只同步选中路径。
+	async record(parent, rel, name, url, sha, expected, msg, adding) {
+		const { gd, parentHead } = await this.cleanParent(parent, rel);
+		ensure(expected === parentHead, '父库版本已变，请重新预览。');
+		const file = path.join(parent, '.gitmodules');
+		const before = fs.existsSync(file) ? fs.readFileSync(file) : null;
+		const work = await fs.promises.mkdtemp(path.join(gd, 'sm-index-'));
+		const temp = (...args) => this.read(parent, args, { GIT_INDEX_FILE: path.join(work, 'index') });
+		let written, committed = false;
+		try {
+			await temp('read-tree', parentHead);
+			if (adding && await temp('ls-files', '--', rel)) await temp('rm', '-r', '--cached', '--', rel);
+			await temp('update-index', '--add', '--cacheinfo', '160000', sha, rel);
+			const config = path.join(work, 'modules');
+			if (before) fs.writeFileSync(config, before);
+			const key = 'submodule.' + name;
+			if (adding) await temp('config', '-f', config, key + '.path', rel);
+			await temp('config', '-f', config, key + '.url', url);
+			written = fs.readFileSync(config);
+			if (before) ensure(fs.readFileSync(file).equals(before), '.gitmodules 已变动，请重试。');
+			fs.writeFileSync(file, written, { flag: before ? 'w' : 'wx' });
+			await temp('add', '--', '.gitmodules');
+			if (adding) await temp('submodule', 'absorbgitdirs', '--', rel);
+			ensure(await this.head(path.join(parent, rel)) === sha, '子仓库版本已改变。');
+			ensure(await this.head(parent) === expected, '父库版本已变，请刷新。');
+			await temp('commit', '-m', msg);
+			committed = true;
+			await this.read(parent, ['reset', '-q', 'HEAD', '--', '.gitmodules', rel]);
+			await this.read(parent, ['config', '--local', key + '.url', isLocalSource(url) ? path.resolve(parent, url) : url]);
+			await this.read(parent, ['config', '--local', key + '.active', 'true']);
+			const saved = await this.read(parent, ['ls-tree', 'HEAD', '--', rel]);
+			ensure(saved.startsWith('160000 commit ' + sha + '\t'), '请复查父库指针。');
+		} catch (e) {
+			if (committed) throw new Error('父库已提交，请刷新核对索引与本地子模块配置。' + e.message);
+			if (written && fs.existsSync(file) && fs.readFileSync(file).equals(written) && await this.head(parent) === expected) {
+				if (before) fs.writeFileSync(file, before);
+				else fs.unlinkSync(file);
+			}
+			throw new Error('父库关联未完成，保留本地仓库。处理后可重新选择同一目录。' + e.message);
+		} finally {
+			await fs.promises.rm(work, { recursive: true, force: true });
+		}
+	}
+
+	// 首次提交失败时丢弃向导的临时索引，保留文件，用户可以重新预览。
+	async importFiles(dir, plan, msg) {
+		const work = await fs.promises.mkdtemp(path.join(dir, '.git', 'sm-import-'));
+		const env = { GIT_INDEX_FILE: path.join(work, 'index') };
+		try {
+			await this.read(dir, ['read-tree', '--empty'], env);
+			for (let i = 0; i < plan.files.length; i += 50)
+				await this.read(dir, ['add', '--', ...plan.files.slice(i, i + 50)], env);
+			const staged = splitZero(await this.read(dir, ['ls-files', '-z'], env)).sort();
+			ensure(JSON.stringify(staged) === JSON.stringify([...plan.files].sort()), '实际文件与预览不同，已停止提交。');
+			ensure(!(await this.head(dir)) && !(await this.read(dir, ['ls-files'])), '子库已变化，请重新预览。');
+			await this.read(dir, ['commit', '--allow-empty', '-m', msg || '导入 ' + shortName(plan.rel)], env);
+			await this.read(dir, ['read-tree', 'HEAD']);
+			return this.head(dir);
+		} finally {
+			await fs.promises.rm(work, { recursive: true, force: true });
+		}
+	}
+
+	async keepLocalVersion(rel, source, sha) {
+		ensure(isLocalSource(source), '本机来源异常，请先检查父库关联。');
+		const child = validateFolder(this.base, rel);
+		await this.root(child);
+		const dest = path.resolve(this.base, source);
+		ensure([path.join(this.base, '.git'), path.dirname(dest), dest].every((d) => statMaybe(d)?.isDirectory()),
+			'未能确认本机副本目录。请先推送并更新父库共享地址。');
+		ensure(await this.head(child) === sha, '子库已改变，请重新预览。');
+		// 每个指针版本保留独立引用，避免更换分支后失去旧稿。
+		await this.read(dest, ['-c', 'protocol.allow=never', '-c', 'protocol.file.allow=always',
+			'fetch', '--no-tags', '--no-recurse-submodules', '--', child, sha + ':refs/sm-pins/' + sha]);
+	}
+
+	async convert(plan, who, msg, parentMsg) {
+		const { rel } = plan;
+		const dir = validateFolder(this.base, rel);
+		ensure(!plan.registered && JSON.stringify(await this.preview(rel)) === JSON.stringify(plan),
+			'目录或仓库状态有变化，请重新预览。');
+		await this.setIdentity(this.base, who);
+		let sha = plan.sha;
+		if (!sha) {
+			if (!plan.existing) await this.read(dir, ['init']);
+			await this.root(dir);
+			await this.setIdentity(dir, await this.identity(this.base));
+			addExcludes(dir, plan.ignored);
+			sha = await this.importFiles(dir, plan, msg);
+		}
+		const gd = await this.read(dir, ['rev-parse', '--absolute-git-dir']);
+		const name = statMaybe(path.join(dir, '.git')).isFile() ? path.basename(gd) :
+			'sm-' + require('crypto').randomBytes(10).toString('hex');
+		ensure(/^sm-[0-9a-f]+$/.test(name), '已关联外部工作树，无法继续。');
+		// 本机独立副本。即使复用现有仓库，也须单独确认共享 URL。
+		const source = './.git/sm-sources/' + name + '.git';
+		const dest = path.resolve(this.base, source);
+		const sources = statMaybe(path.dirname(dest));
+		ensure(!sources || sources.isDirectory(), '本机来源目录不能是符号链接。');
+		if (!fs.existsSync(dest)) await this.read(this.base, ['-c', 'protocol.allow=never', '-c', 'protocol.file.allow=always',
+			'clone', '--bare', '--no-hardlinks', '--', dir, dest]);
+		else await this.keepLocalVersion(rel, source, sha);
+		await this.read(this.base, ['--git-dir', dest, 'cat-file', '-e', sha + '^{commit}']);
+		await this.record(this.base, rel, name, source, sha, plan.parentHead, parentMsg || '关联子仓库 ' + rel, true);
+		await this.root(dir);
+		ensure(await this.head(dir) === sha, '子库版本已改变，请检查指针。');
+		return sha;
+	}
+
+	async modules(dir, rev) {
+		const files = splitZero(await this.read(dir, ['ls-tree', '-rz', rev]));
+		const links = files.filter((f) => f.startsWith('160000 '));
+		if (!links.length) return [];
+		const byPath = new Map();
+		if (files.some((f) => f.endsWith('\t.gitmodules'))) {
+			const list = await this.read(dir, ['config', '-z', '--blob', rev + ':.gitmodules', '--list']);
+			const defs = new Map();
+			for (const f of splitZero(list)) {
+				const m = f.match(/^submodule\.(.+)\.(path|url)\n(.+)$/);
+				if (!m) continue;
+				if (!defs.has(m[1])) defs.set(m[1], { name: m[1] });
+				defs.get(m[1])[m[2]] = m[3];
+			}
+			for (const d of defs.values()) byPath.set(d.path, d);
+		}
+		return links.map((line) => {
+			const rel = line.slice(line.indexOf('\t') + 1);
+			return { rel, sha: line.split('\t')[0].split(' ')[2], ...byPath.get(rel) };
+		});
+	}
+
+	async remoteState(dir) {
+		await this.root(dir);
+		const branch = await this.optional(dir, ['symbolic-ref', '-q', '--short', 'HEAD']);
+		const branches = splitLines(await this.read(dir, ['for-each-ref', '--format=%(refname:strip=2)', 'refs/heads']));
+		const names = splitLines(await this.read(dir, ['remote']));
+		const tracking = branch && await this.optional(dir, ['config', '--get', 'branch.' + branch + '.remote']);
+		const name = names.includes(tracking) ? tracking : names.includes('origin') ? 'origin' : names[0] || 'origin';
+		ensure(/^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$/.test(name), '请先检查远端名称。');
+		if (!names.length) return { branch, branches, name, url: '', push: '' };
+		const get = async (push) => {
+			const r = await this.run(dir, ['remote', 'get-url', ...(push ? ['--push'] : []), '--all', name]);
+			ensure(r.ok && splitLines(r.out).length === 1, '该远端有多条地址，无法确定唯一目标。请先整理远端配置。');
+			return r.out;
+		};
+		const url = await get(false);
+		const push = await get(true);
+		const mirror = await this.optional(dir, ['config', '--bool', '--get', 'remote.' + name + '.mirror']);
+		ensure(mirror !== 'true', '镜像远端可能修改多个分支，请另选普通仓库。');
+		return { branch, branches, name, url, push };
+	}
+
+	async refs(dir, url) {
+		validRemote(url);
+		const target = await this.run(dir, ['ls-remote', '--get-url', '--', url]);
+		ensure(target.ok && target.out === url, 'Git 会重写该地址。请直接使用实际克隆地址，再重新测试。');
+		const r = await this.run(dir, ['ls-remote', '--refs', '--', url], {}, 60000);
+		ensure(r.ok, gitFailure(r));
+		return new Map(splitLines(r.out).map((line) => {
+			const [sha, ref] = line.split('\t');
+			return [ref, sha];
+		}));
+	}
+
+	async inspect(dir, url, branch, state) {
+		validRemote(url);
+		ensure(state.branch && state.branches.includes(branch), '请先创建提交或切回分支。');
+		ensure(!state.url || state.push === state.url, '读取和推送地址不同，已停止自动改绑。请先核对远端配置。');
+		const ref = 'refs/heads/' + branch;
+		const sha = await this.read(dir, ['rev-parse', '--verify', ref]);
+		const refs = await this.refs(dir, url);
+		const old = refs.get(ref);
+		let conflict = '';
+		if (refs.size && !old) conflict = '远端已有内容，但没有同名分支。请核对远端或另选空仓库。';
+		if (old && old !== sha && !(await this.run(dir, ['merge-base', '--is-ancestor', old, sha])).ok)
+			conflict = '远端包含本地没有的提交。请先检查 README 或历史分叉，当前不会合并或覆盖。';
+		const range = old && !conflict ? old + '..' + sha : sha;
+		const count = await this.read(dir, ['rev-list', '--count', range]);
+		const files = splitZero(await this.read(dir, old && !conflict ?
+			['diff', '--name-only', '-z', old, sha] : ['ls-tree', '--name-only', '-rz', sha]));
+		const modules = await this.modules(dir, sha);
+		return { state, url, branch, ref, sha, old, conflict, count, files, modules, dir };
+	}
+
+	async saveConnection(plan) {
+		const { state, url, ref, dir, sha } = plan;
+		validRemote(url);
+		const now = await this.remoteState(dir);
+		ensure(JSON.stringify(now) === JSON.stringify(state) && await this.read(dir, ['rev-parse', '--verify', ref]) === sha,
+			'分支、提交或远端已变，请重新检查。');
+		if (state.url !== url) {
+			const pushUrl = await this.optional(dir, ['config', '--get', 'remote.' + state.name + '.pushurl']);
+			ensure(!pushUrl, '存在独立的推送地址，不能自动改绑。');
+			const cmd = state.url ? 'set-url' : 'add';
+			const saved = await this.run(dir, ['remote', cmd, state.name, url]);
+			ensure(saved.ok, '保存连接失败，请检查本地 Git 配置。');
+		}
+		const saved = await this.remoteState(dir);
+		ensure(saved.name === state.name && saved.url === url && saved.push === url,
+			'实际地址与选择的目标不同，请检查 Git 地址重写配置。未推送。');
+	}
+
+	async verify(plan) {
+		const refs = await this.refs(plan.dir, plan.url);
+		return refs.get(plan.ref) === plan.sha;
+	}
+
+	async publish(plan) {
+		ensure(!plan.conflict, plan.conflict);
+		const { dir, url, ref, old, sha, state } = plan;
+		const refs = await this.refs(dir, url);
+		ensure(refs.get(ref) === old && (old || !refs.size), '远端已改变，请重新测试连接。');
+		await this.saveConnection(plan);
+		ensure(await this.read(dir, ['rev-parse', '--verify', ref]) === sha, '本地提交已改变，请重新预览。');
+		const res = await this.run(dir, ['push', '--no-follow-tags', '--recurse-submodules=no',
+			'--set-upstream', state.name, ref + ':' + ref], {}, 180000);
+		let verified;
+		try { verified = await this.verify(plan); } catch (_) {
+			return { pending: true, message: '暂时无法复查远端。请恢复网络后先核验，避免重复推送。' };
+		}
+		if (!verified) return { pending: true, message: res.ok ? '远端版本与预览不一致，请先复查。' : gitFailure(res) };
+		ensure(res.ok || sha === old, '远端已有此版本，但跟踪配置待确认。请重新测试连接。');
+		return { pending: false };
+	}
+
+	async checkSource(dir, url, sha) {
+		const tips = [...(await this.refs(this.base, url))]
+			.filter(([ref]) => ref.startsWith('refs/heads/') || ref.startsWith('refs/tags/'))
+			.map(([, sha]) => sha);
+		if (tips.includes(sha)) return true;
+		// 仅在本机拥有远端分支历史时证明旧指针可达，未知不能当作成功。
+		if (fs.existsSync(path.join(dir, '.git'))) {
+			await this.root(dir);
+			for (const tip of tips.slice(0, 30)) {
+				if ((await this.run(dir, ['merge-base', '--is-ancestor', sha, tip])).ok) return true;
+			}
+		}
+		return false;
+	}
+
+	async updateSource(parent, rel, url, sha, expected) {
+		const dir = validateFolder(parent, rel);
+		await this.root(dir);
+		const m = (await this.modules(parent, expected)).find((v) => v.rel === rel);
+		ensure(m && m.name && m.url && !/[\r\n]/.test(m.name), '未找到可更新的父库关联。');
+		ensure(await this.head(dir) === sha, '子库版本已改变，请重新核验。');
+		ensure(await this.checkSource(dir, url, sha), '共享来源未能验证该版本。请先检查地址和推送结果。');
+		if (m.url !== url || m.sha !== sha)
+			await this.record(parent, rel, m.name, url, sha, expected, '更新子仓库来源与版本 ' + rel, false);
+	}
+}
+
+function validRemote(raw) {
+	const bad = '请复制干净的 HTTPS 或 SSH 克隆地址，不能含密码、令牌、查询参数或文件页面路径。';
+	ensure(raw && !/[\s\\?#%]|\/\.{1,2}(\/|$)/.test(raw), bad);
+	const scp = raw.match(/^git@([a-z0-9_.-]+):(.+)$/i);
+	ensure(scp || /^(https?|ssh):\/\/[^/]/i.test(raw), bad);
+	let url;
+	try { url = new URL(scp ? 'ssh://git@' + scp[1] + '/' + scp[2] : raw); } catch (_) { throw new Error(bad); }
+	const ssh = url.protocol === 'ssh:';
+	ensure((ssh || url.protocol === 'https:' || url.protocol === 'http:') &&
+		!url.password && (!url.username || (ssh && url.username === 'git')) &&
+		/^[a-z0-9_[\]:][a-z0-9_.:[\]-]*$/i.test(url.hostname) && !/^[-.]/.test(url.hostname), bad);
+	const parts = url.pathname.replace(/^\/|\/$/g, '').split('/');
+	ensure(parts.length >= 2 && parts.every((s) => /^[\p{L}\p{N}_.-]+$/u.test(s) && !s.startsWith('-')) &&
+		!parts.slice(2).some((s) => /^(tree|blob|src|settings|issues|pull|pulls|commits?|releases|raw|wiki)$/i.test(s)) &&
+		(url.hostname !== 'github.com' || parts.length === 2), bad);
+	return url;
+}
+
+function displayRemote(url) {
+	if (!url) return '未配置';
+	if (isLocalSource(url)) return '仅本机';
+	try { validRemote(url); return url; } catch (_) { return '本地或非标准地址（已隐藏）'; }
+}
+
+
+/* ---------------- 新手向导 ---------------- */
+
+class SetupModal extends Modal {
+	constructor(view, action, rel = '') {
+		super(view.app);
+		this.view = view;
+		this.g = view.plugin.setup();
+		this.action = action;
+		this.rel = rel;
+		this.site = '';
+	}
+
+	onOpen() {
+		this.contentEl.addClass('sm-setup');
+		this.page('正在检查仓库');
+		this.perform(async () => {
+			if (this.action === 'remote' || this.action === 'push') return this.remote(this.rel, this.action === 'push');
+			const loc = await this.g.location();
+			if (loc.kind === 'plain' || (loc.root && !(await this.g.head(loc.root)))) return this.parent(loc.kind);
+			ensure(loc.root, loc.message);
+			return this.action === 'check' ? this.check() : this.select(this.rel);
+		});
+	}
+
+	onClose() {
+		this.closed = true;
+		this.contentEl.empty();
+	}
+
+	async perform(fn) {
+		if (this.busy || this.closed) return;
+		this.busy = true;
+		this.contentEl.addClass('is-busy');
+		this.report.setText('正在处理…');
+		try {
+			await fn();
+			if (this.report.textContent === '正在处理…') this.report.setText('');
+		} catch (e) {
+			const msg = redactGit(e.message);
+			if (this.closed) new Notice(msg, 9000);
+			else {
+				this.report.setText(msg);
+				this.report.scrollIntoView({ block: 'nearest' });
+			}
+		} finally {
+			this.busy = false;
+			this.contentEl.removeClass('is-busy');
+		}
+	}
+
+	async write(fn) {
+		ensure(!this.closed, '向导已关闭。');
+		const plugin = this.view.plugin;
+		ensure(!plugin.setupBusy && !this.view.acting, '另一个 Git 操作还未结束。');
+		plugin.setupBusy = true;
+		try { return await fn(); }
+		finally {
+			plugin.setupBusy = false;
+			await this.view.refresh();
+		}
+	}
+
+	page(title, label = '') {
+		this.titleEl.setText(title);
+		this.contentEl.empty();
+		this.box = this.contentEl.createDiv();
+		if (label) this.box.createDiv({ cls: 'sm-step', text: label });
+		this.report = this.contentEl.createDiv({ cls: 'sm-report', attr: { role: 'status' } });
+		this.actions = this.contentEl.createDiv({ cls: 'sm-modal-btns' });
+		this.button('关闭', () => this.close());
+		this.contentEl.scrollTop = 0;
+	}
+	note(text, warn = false) {
+		return this.box.createDiv({ cls: warn ? 'sm-tip is-alert' : 'sm-tip', text });
+	}
+	button(text, fn, primary = false, el = this.actions) {
+		const b = el.createEl('button', { text, cls: primary ? 'mod-cta' : '' });
+		b.onclick = () => this.perform(fn);
+		return b;
+	}
+	field(label, value = '', hint = '') {
+		const wrap = this.box.createEl('label', { cls: 'sm-field', text: label });
+		const input = wrap.createEl('input', { type: 'text', attr: { placeholder: hint, autocomplete: 'off' } });
+		input.value = value;
+		return input;
+	}
+	options(label, values, current) {
+		const wrap = this.box.createEl('label', { cls: 'sm-field', text: label });
+		const select = wrap.createEl('select');
+		for (const v of values) select.createEl('option', { text: v, value: v });
+		select.value = current;
+		return select;
+	}
+	list(label, items) {
+		const d = this.box.createEl('details');
+		d.createEl('summary', { text: label + ' · ' + items.length });
+		d.ontoggle = () => {
+			if (!d.open || d.children.length > 1) return;
+			d.createEl('pre', { text: items.join('\n') || '无' });
+		};
+	}
+	required(input) {
+		ensure(input.value.trim(), '请填写' + input.parentElement.firstChild.textContent + '。');
+		return input.value.trim();
+	}
+
+	async identity(dir = this.g.base) {
+		if (await this.g.identity(dir)) return () => null;
+		this.note('缺少 Git 提交身份。姓名和邮箱会写入提交记录，向导只设置本次涉及的仓库。');
+		const name = this.field('提交姓名');
+		const email = this.field('提交邮箱');
+		return () => ({ name: this.required(name), email: this.required(email) });
+	}
+
+	async parent(kind) {
+		this.page('为当前宝库启用 Git', '本机建仓 · 第 1 步');
+		this.note(this.g.base + '\n只创建空的首次提交，不会加入笔记、上传文件或改动其他仓库。');
+		if (kind === 'plain') this.list('写入本机 Git 忽略规则', setupIgnore);
+		else this.note('沿用已有仓库及忽略设置，已有暂存内容不会进入空提交。');
+		const who = await this.identity();
+		const msg = this.field('首次提交说明', '初始化宝库');
+		this.button('确认启用', async () => {
+			await this.write(() => this.g.initParent(who(), this.required(msg)));
+			this.page('父库已就绪', '仅保存在本机');
+			this.note('现在可以选择一个项目目录作为子仓库。普通笔记尚未提交到父库。');
+			this.button('配置父库远端', () => this.remote(''));
+			this.button('添加第一个子仓库', () => this.select(this.rel), true);
+		}, true);
+	}
+
+	async select(rel) {
+		this.page('选择成果文件夹', '本机建仓 · 第 2 步');
+		const folders = this.app.vault.getAllLoadedFiles().filter((f) => f.children && f.path !== '/')
+			.map((f) => f.path).sort((a, b) => Number(b.startsWith('4-成果/')) - Number(a.startsWith('4-成果/')) || a.localeCompare(b));
+		const filter = this.field('输入名称查找文件夹', '', '例如 4-成果/课程');
+		const select = this.options('也可在文件列表右键选择「转为子仓库」', [], '');
+		select.size = 6;
+		const update = () => {
+			select.empty();
+			for (const p of folders.filter((p) => p.toLowerCase().includes(filter.value.toLowerCase())))
+				select.createEl('option', { value: p, text: p });
+			select.selectedIndex = 0;
+		};
+		filter.oninput = update;
+		update();
+		this.button('预览文件', () => this.preview(select.value), true);
+		if (rel) await this.preview(rel);
+	}
+
+	async preview(rel) {
+		const plan = await this.g.preview(rel);
+		if (plan.registered) {
+			await this.view.locate(rel);
+			new Notice('已在面板定位到该子仓库。');
+			this.close();
+			return;
+		}
+		this.page('将「' + shortName(rel) + '」转为子仓库', rel);
+		this.note('保留路径、文件和链接。本次只写本机。父库将单独提交 .gitmodules 和该目录指针，不带入其他暂存项。');
+		this.note(plan.sha ? '复用已有历史、分支和远端。先在本机建立关联，再单独确认共享地址。' :
+			'按当前文件创建独立历史，包括未暂存的编辑。原有历史仍在父库。' + (!plan.files.length ? '没有可加入的文件，将创建空提交。' : ''), true);
+		this.list('子仓库文件', plan.files);
+		this.list('保留在磁盘，未纳入子库', plan.ignored);
+		this.list('父库将停止逐文件跟踪', plan.tracked);
+		const who = await this.identity();
+		const msg = !plan.sha && this.field('子库首次提交说明', '导入 ' + shortName(rel));
+		const parentMsg = this.field('父库关联说明', '关联子仓库 ' + rel);
+		this.button('返回', () => this.select());
+		this.button('确认创建并关联', async () => {
+			const sha = await this.write(() => this.g.convert(plan, who(), msg && this.required(msg), this.required(parentMsg)));
+			await this.view.locate(rel);
+			this.page('已关联「' + shortName(rel) + '」', '父库已记录 ' + shortSha(sha));
+			this.note('仅本机 · 初始版本另存于父库 Git 数据目录。可以继续提交。换机前还需推送子库并确认共享地址。');
+			this.button('仅本机', () => this.close());
+			this.button('连接 GitHub / Gitea', () => this.remote(rel), true);
+		}, true);
+	}
+
+
+	async remote(rel, quick = false, preset = '') {
+		const dir = rel ? validateFolder(this.g.base, rel) : this.g.base;
+		const state = await this.g.remoteState(dir);
+		this.page(rel ? '只推送「' + shortName(rel) + '」' : '配置父库远端', rel || '宝库父库 · ' + dir);
+		if (!state.branch || !state.branches.length) {
+			if (!state.branch) {
+				this.note('当前处于分离状态，请先切回工作分支。', true);
+				const row = this.view.rows.find((r) => r.path === rel);
+				if (row) this.button('切回分支', () => { this.close(); return this.view.act(row, 'checkoutbranch'); }, true);
+			} else {
+				this.note('当前分支还没有提交。');
+				if (!rel) this.button('创建首次提交', () => this.parent('repo'), true);
+			}
+			return;
+		}
+		this.note((rel ? '只操作该子仓库。父库和其他项目不会一起上传。' : '只推父库。子库内容需分别上传，换机前请检查子库来源。') +
+			'\n当前连接 ' + state.name + ' · ' + displayRemote(state.url));
+		if (state.push !== state.url) this.note('另有独立推送地址 ' + displayRemote(state.push) + '，请先核对现有设置。', true);
+		const address = preset || (displayRemote(state.url) === state.url ? state.url : '');
+		const gh = !address || /github\.com[:/]/i.test(address);
+		const provider = this.options('平台', ['GitHub', 'Gitea'], gh ? 'GitHub' : 'Gitea');
+		const help = this.box.createDiv({ cls: 'sm-guide' });
+		const guide = () => {
+			const github = provider.value === 'GitHub';
+			help.empty();
+			if (!github) {
+				help.createDiv({ text: 'Gitea 站点地址（含端口及子路径，不清楚请询问管理员）' });
+				const input = help.createEl('input', { type: 'text', attr: { placeholder: 'https://git.example.org:3000/git/' } });
+				input.value = this.site;
+				input.oninput = () => { this.site = input.value.trim(); };
+			}
+			this.button(github ? '打开 GitHub 新建页' : '打开 Gitea 站点', () => {
+				if (github) return openInBrowser('https://github.com/new');
+				ensure(/^https?:\/\//i.test(this.site) && !/[@?#\\\s]/.test(this.site), '请填写干净的 HTTP(S) 站点地址。');
+				openInBrowser(new URL(this.site).href);
+			}, false, help);
+			help.createDiv({ text: '① 登录或注册 → 新建仓库 → 选择个人或组织，填写仓库名，建议私有。\n② 保持空仓库，关闭初始化、README、许可证和模板。\n③ 复制仓库首页的 HTTPS 或 SSH 克隆地址，回到这里粘贴。已有仓库可直接粘贴。' });
+			const auth = help.createEl('details');
+			auth.createEl('summary', { text: 'Git 登录、重新授权和权限帮助' });
+			auth.createDiv({ text: '网页登录与 Git 授权相互独立。优先复用系统 Git 凭据或已配置的 SSH。请向仓库所有者确认写入权限。\n' +
+				(github ? 'HTTPS 可安装 Git Credential Manager，在系统弹出的浏览器里授权，再点「测试连接」。' :
+					'检查内网、VPN 和证书。开启双重验证后，可用 SSH 或在「设置 → 应用」创建访问令牌，仅交给系统凭据管理器。') +
+				' 不要把令牌放在地址里。' });
+			this.button('打开认证帮助', () => openInBrowser(github ?
+				'https://docs.github.com/zh/get-started/git-basics/caching-your-github-credentials-in-git' :
+				'https://docs.gitea.com/usage/user-setting/multi-factor-authentication/'), false, auth);
+		};
+		provider.onchange = guide;
+		guide();
+		const url = this.field('我已创建 · 粘贴克隆地址', address, 'https://github.com/team/course.git');
+		url.onpaste = (e) => {
+			try { validRemote(e.clipboardData.getData('text').trim()); }
+			catch (err) { e.preventDefault(); this.report.setText(err.message); }
+		};
+		this.box.createEl('small', { text: 'SSH 示例　ssh://git@git.example.org:2222/team/course.git' });
+		const branch = this.options('推送分支', state.branches, state.branch);
+		const test = async () => {
+			const target = this.required(url);
+			const parsed = validRemote(target);
+			ensure((provider.value === 'GitHub') === (parsed.hostname === 'github.com'), '平台与目标主机不匹配，请核对地址或切换平台。');
+			const plan = await this.g.inspect(dir, target, branch.value, state);
+			plan.rel = rel;
+			this.review(plan);
+		};
+		if (!rel) this.button('换机检查', () => this.check());
+		this.button('测试连接', test, true);
+		if (quick && address && state.url === state.push && !this.closed) await test();
+	}
+
+	web(url) {
+		const parsed = validRemote(url);
+		if (parsed.protocol === 'ssh:' && parsed.hostname !== 'github.com') {
+			ensure(/^https?:\/\//i.test(this.site) && !/[@?#\\\s]/.test(this.site),
+				'SSH 与网页端口可能不同。请返回配置页填写 Gitea 网页站点地址。');
+			return openInBrowser(new URL(this.site.replace(/\/?$/, '/') + parsed.pathname.split('/').slice(-2).join('/').replace(/\.git$/, '')).href);
+		}
+		openInBrowser(normalizeRepoUrl(url));
+	}
+
+	review(plan) {
+		const { rel, url, state, branch, sha, count, files, modules, conflict } = plan;
+		const parsed = validRemote(url);
+		this.page('确认上传范围', '读取成功 · 写入待验证');
+		this.note((rel || '宝库父库') + ' → ' + url + '\n' + branch + ' · ' + (plan.old ? shortSha(plan.old) : '空分支') + ' → ' + shortSha(sha) + ' · ' + count + ' 个提交');
+		if (state.url && state.url !== url)
+			this.note('保存或推送将修改 ' + state.name + ' 连接。原地址 ' + displayRemote(state.url) + '\n新地址 ' + url, true);
+		this.note('可见性未知，请打开网页核实是否私有。' + (url.startsWith('http:') ? 'HTTP 未加密，建议使用 HTTPS。' : '') +
+			'\n推送会包含该分支的提交历史。请检查笔记、插件设置、附件及已删除的私密文件。未提交的编辑不会上传。' +
+			(!rel ? '\n父库旧历史可能仍包含已拆分的文件。此次不推送子库。' : ''), true);
+		this.list(plan.old && !conflict ? '与远端相比的文件变化' : '当前提交文件（不含旧版清单）', files);
+		if (modules.length) this.list('子库来源 · 仅本机的来源不能换机取回',
+			modules.map((m) => m.rel + ' · ' + shortSha(m.sha) + ' · ' + displayRemote(m.url)));
+		this.button('返回修改', () => this.remote(rel, false, url));
+		if (parsed.protocol === 'ssh:' && parsed.hostname !== 'github.com' && !this.site) {
+			const site = this.field('Gitea 网页站点（打开网页时使用）', '', 'https://git.example.org/');
+			site.oninput = () => { this.site = site.value.trim(); };
+		}
+		this.button('查看远端', () => this.web(url));
+		if (conflict) this.note(conflict, true);
+		if (plan.old === sha && rel && state.branch === branch && state.url === url)
+			this.button('已推送，继续更新父库', () => this.share(plan));
+		this.button('仅保存连接', async () => {
+			await this.write(() => this.g.saveConnection(plan));
+			this.page('连接已保存');
+			this.note('没有上传。之后可通过面板继续推送。');
+			this.button('继续检查', () => this.remote(rel, true));
+		});
+		if (!conflict) this.button('确认推送', async () => {
+			const result = await this.write(() => this.g.publish(plan));
+			this.result(plan, result);
+		}, true);
+	}
+
+	result(plan, result) {
+		const { rel, url, branch, sha } = plan;
+		this.page(result.pending ? '推送待核验' : '远端版本已核对', (rel || '父库') + ' · ' + branch);
+		this.note(url + '\n' + shortSha(sha) + ' · ' + (result.message ||
+			(rel ? '父库未上传。下次可在子库卡片点「推送」。' : '只核验了父库。请分别检查子库是否可取回。')), result.pending);
+		this.button('打开远端仓库', () => this.web(url));
+		this.button('检查连接', () => this.remote(rel));
+		if (result.pending) {
+			this.button('重新核验', async () => {
+				ensure(await this.g.verify(plan), '远端仍未匹配。可检查连接、重新授权后重试。');
+				this.result(plan, { pending: false });
+			}, true);
+		} else if (rel && plan.state.branch === branch) {
+			this.button('继续更新父库', () => this.share(plan), true);
+		} else if (!rel) this.button('换机检查', () => this.check());
+	}
+
+	async share({ rel, url, sha }) {
+		const { cwdAbs: parent, pathspec: target } = this.view.routeFor(rel);
+		const expected = await this.g.head(parent);
+		const m = (await this.g.modules(parent, expected)).find((entry) => entry.rel === target);
+		ensure(m, '未找到父库登记，请重新检查子模块。');
+		this.page('确认父库的共享来源', '只更新本地父库 · ' + rel);
+		this.note('原来源 ' + displayRemote(m.url) + '\n记录版本 ' + shortSha(m.sha) + ' → ' + shortSha(sha));
+		this.note('请确认协作者可以读取此地址。个人推送地址可以和共享地址不同。核对成功后将单独提交 .gitmodules 和指针，不上传父库。', true);
+		const source = this.field('供他人克隆的地址', displayRemote(m.url) === m.url ? m.url : url);
+		const who = await this.identity(parent);
+		this.button('核对并提交关联', async () => {
+			await this.write(async () => {
+				validRemote(this.required(source));
+				await this.g.setIdentity(parent, who());
+				await this.g.updateSource(parent, target, this.required(source), sha, expected);
+			});
+			this.page('已核对父库关联');
+			this.note('子库已推送，父库仍未上传。' + (parent !== this.g.base ? '这是嵌套子库，请先推送其直接父库。' : ''));
+			this.button('继续配置父库', () => this.remote(path.relative(this.g.base, parent).split(path.sep).join('/')), true);
+		}, true);
+	}
+
+	async check() {
+		const rev = await this.g.head(this.g.base);
+		const modules = await this.g.modules(this.g.base, rev);
+		this.page('换机检查', '父库当前提交 · ' + shortSha(rev));
+		const state = await this.g.remoteState(this.g.base);
+		this.note('父库当前分支 ' + (state.branch || '已分离') + ' · ' + displayRemote(state.url) +
+			'\n这里只检查子库依赖。请单独确认父库提交也已推送。');
+		this.note('将按下列地址检查已登记的子仓库。只读取远端引用，不上传文件。检查结果仅代表当前账号。');
+		const rows = modules.map((m) => {
+			const row = this.box.createDiv({ cls: 'sm-tip' });
+			row.createDiv({ text: m.rel + ' · ' + shortSha(m.sha) + '\n' + displayRemote(m.url) });
+			const status = row.createDiv({ text: '待检查' });
+			if (this.view.rows.some((r) => r.path === m.rel && r.state !== 'off'))
+				this.button('检查连接 / 更新关联', () => this.remote(m.rel), false, row);
+			return { m, status };
+		});
+		if (!modules.length) this.note('当前父库提交中没有子仓库。');
+		this.button('配置父库远端', () => this.remote(''));
+		if (modules.length) this.button('检查这些地址', async () => {
+			for (const { m, status } of rows) {
+				if (this.closed) break;
+				if (!m.url || displayRemote(m.url) !== m.url) {
+					status.setText('本机或相对来源，换机前请配置可用地址。');
+					continue;
+				}
+				status.setText('正在核对…');
+				try {
+					const child = path.join(this.g.base, m.rel);
+					if (statMaybe(child)) validateFolder(this.g.base, m.rel);
+					const ok = await this.g.checkSource(child, m.url, m.sha);
+					status.setText(ok ? '已核对此版本。嵌套依赖需另行检查。' : '未找到指定版本或本机历史不足，请先核对子库推送。');
+				} catch (e) { status.setText(e.message); }
+			}
+		}, true);
+	}
+}
+
+
 /* ---------------- 侧边栏视图 ---------------- */
 
 class SubmoduleManagerView extends ItemView {
+	wizard(action, rel = '') {
+		if (!this.acting && !this.plugin.setupBusy) new SetupModal(this, action, rel).open();
+	}
+
+	async locate(rel) {
+		this.filter = 'all';
+		if (!this.rows.some((r) => r.path === rel)) await this.refresh();
+		else this.render();
+		const row = [...this.contentEl.querySelectorAll('.sm-row')].find((el) => el.dataset.path === rel);
+		if (row) {
+			row.scrollIntoView({ block: 'center' });
+			row.addClass('sm-located');
+		}
+	}
+
 	constructor(leaf, plugin) {
 		super(leaf);
 		this.plugin = plugin;
@@ -584,26 +1440,44 @@ class SubmoduleManagerView extends ItemView {
 
 	/* obsidian-git 事件触发：防抖 + 忙碌时跳过 */
 	softRefresh() {
-		if (this.loading || this.acting) return;
+		if (this.loading || this.acting || this.plugin.setupBusy) return;
 		if (this._debounceTimer) clearTimeout(this._debounceTimer);
 		this._debounceTimer = setTimeout(() => {
 			this._debounceTimer = null;
-			if (!this.loading && !this.acting) this.refresh();
+			if (!this.loading && !this.acting && !this.plugin.setupBusy) this.refresh();
 		}, 1500);
 	}
 
 	async refresh() {
+		if (this.refreshing) await this.refreshing;
+		if (this.refreshing) return this.refreshing;
+		this.refreshing = this.readPanel();
+		try { await this.refreshing; } finally { this.refreshing = null; }
+	}
+
+	async readPanel() {
 		this.loading = true;
 		this.error = null;
+		this.setupKind = null;
 		this.render();
 		try {
-			const root = await this.plugin.detectRepoRoot();
-			this.repoRoot = root;
-			if (!root) {
-				this.error = '当前库不是 git 仓库（未找到 .git），无法管理子仓库。';
-			} else if (!fs.existsSync(path.join(root, '.gitmodules'))) {
-				this.error = `仓库根目录没有 .gitmodules（无子仓库）：${root}`;
-			} else {
+			this.rows = [];
+			this.rootModules = [];
+			this.repoRoot = null;
+			const g = this.plugin.setup();
+			const { kind, root, message } = await g.location();
+			this.setupKind = kind;
+			if (kind !== 'repo') {
+				this.error = message;
+				return;
+			}
+			this.repoRoot = this.plugin._repoRoot = root;
+			if (!(await g.head(root))) {
+				this.setupKind = 'unborn';
+				this.error = '当前宝库还没有提交。请先创建空的首次提交。';
+				return;
+			}
+			if (fs.existsSync(path.join(root, '.gitmodules'))) {
 				const r = await this.plugin.git(['submodule', 'status', '--recursive']);
 				if (!r.ok) {
 					this.error = 'git submodule status 失败：' + (r.err || '').slice(0, 300);
@@ -685,15 +1559,38 @@ class SubmoduleManagerView extends ItemView {
 		const btnRefresh = header.createEl('button', { cls: 'clickable-icon sm-refresh' });
 		btnRefresh.innerHTML = '&#8635;';
 		btnRefresh.title = '刷新';
+		btnRefresh.disabled = this.loading || !!this.acting;
 		btnRefresh.onclick = () => this.refresh();
 
+		if (this.loading) {
+			el.createDiv({ cls: 'sm-empty', text: '正在读取仓库…' });
+			return;
+		}
+		const entry = (box, text, action) => {
+			box.createEl('button', { text }).onclick = () => this.wizard(action);
+		};
 		if (this.error) {
 			el.createDiv({ cls: 'sm-empty', text: this.error });
+			if (['plain', 'unborn'].includes(this.setupKind))
+				entry(el, this.setupKind === 'plain' ? '为当前宝库启用 Git' : '创建首次提交', 'parent');
+			if (this.setupKind === 'missing') {
+				const settings = el.createDiv({ cls: 'sm-toolbar' });
+				settings.createEl('button', { text: '检查 Git 设置' }).onclick = () => {
+					this.app.setting.open();
+					this.app.setting.openTabById(this.plugin.manifest.id);
+				};
+				settings.createEl('button', { text: '重新检测' }).onclick = () => this.refresh();
+			}
 			return;
 		}
 		if (this.repoRoot) {
 			el.createDiv({ cls: 'sm-sub', text: this.repoRoot });
 		}
+
+		const setup = el.createDiv({ cls: 'sm-toolbar sm-start' });
+		entry(setup, this.rows.length ? '＋ 添加子仓库' : '添加第一个子仓库', 'add');
+		entry(setup, '配置父库远端', 'remote');
+		if (this.rows.length) entry(setup, '换机检查', 'check');
 
 		/* 汇总（可点击筛选）+ 工具条 */
 		const mounted = this.rows.filter((r) => r.state !== 'off');
@@ -752,7 +1649,7 @@ class SubmoduleManagerView extends ItemView {
 		});
 		const list = el.createDiv({ cls: 'sm-list' });
 		if (!this.rows.length && !this.loading) {
-			list.createDiv({ cls: 'sm-empty', text: '没有读取到子仓库。' });
+			list.createDiv({ cls: 'sm-empty', text: '选择一个成果目录，可在本机独立提交。也可以右键文件夹 → 转为子仓库。' });
 		} else if (!visibleRows.length && !this.loading) {
 			const labelMap = { mounted: '挂载', hidden: '已隐藏', uninit: '未初始化', drift: '指针漂移' };
 			list.createDiv({
@@ -799,6 +1696,7 @@ class SubmoduleManagerView extends ItemView {
 
 	renderRow(container, r) {
 		const row = container.createDiv({ cls: 'sm-row' + (r.state === 'off' ? ' is-off' : '') });
+		row.dataset.path = r.path;
 		const top = row.createDiv({ cls: 'sm-row-top' });
 		const nameEl = top.createDiv({ cls: 'sm-name' });
 		if (r.webUrl) {
@@ -907,6 +1805,7 @@ class SubmoduleManagerView extends ItemView {
 			const bPush = actions.createEl('button', { text: '推送' });
 			bPush.title = 'git push（无上游分支时自动建立跟踪）';
 			bPush.onclick = () => this.act(r, 'push');
+			actions.createEl('button', { text: r.webUrl ? '管理远端' : '配置远端' }).onclick = () => this.wizard('remote', r.path);
 		}
 	}
 
@@ -1061,7 +1960,8 @@ class SubmoduleManagerView extends ItemView {
 	}
 
 	async act(r, op, silent = false) {
-		if (this.acting) return;
+		if (this.loading || this.acting || this.plugin.setupBusy) return;
+		if (op === 'push') return this.wizard('push', r.path);
 		const root = this.repoRoot || (await this.plugin.detectRepoRoot());
 		if (!root) {
 			new Notice('未找到 git 仓库根，无法操作。');
@@ -1075,6 +1975,14 @@ class SubmoduleManagerView extends ItemView {
 		if (!silent) new Notice(`正在${this.actLabel(op)}：${shortName(r.path)}`);
 
 		try {
+			if (r.state !== 'off' && (op === 'hide' || op === 'purge')) {
+				// deinit 会删除被忽略的文件，stash -u 无法保留它们。
+				const ignored = await git(['-C', abs, 'ls-files', '-oi', '--exclude-standard', '-z']);
+				if (!ignored.ok || ignored.out) {
+					new Notice('请先备份并移出子仓库中被忽略的文件，避免卸载时丢失。', 8000);
+					return;
+				}
+			}
 			if (op === 'init') {
 				// 恢复与初始化同一条命令：git submodule update --init [--recursive] -- <path>
 				const route = this.routeFor(r.path);
@@ -1147,34 +2055,6 @@ class SubmoduleManagerView extends ItemView {
 					} catch (e) { /* 联动失败不影响主流程 */ }
 				}).open();
 				return; // 后续收尾由 Modal 回调自行完成
-			} else if (op === 'push') {
-				/* git push；无上游分支时自动 -u 建立跟踪；detached / 无远端友好拦截。 */
-				const bRes = await git(['-C', abs, 'rev-parse', '--abbrev-ref', 'HEAD']);
-				const branch = bRes.ok ? bRes.out : '?';
-				if (!branch || branch === 'HEAD' || branch === '?') {
-					new Notice(`${shortName(r.path)} 处于 detached HEAD，无法推送；请先在子仓库里切换或新建分支。`, 8000);
-					return;
-				}
-				const remotes = await git(['-C', abs, 'remote']);
-				if (!remotes.ok || !remotes.out) {
-					new Notice(`${shortName(r.path)} 未配置远端，无法推送。`, 6000);
-					return;
-				}
-				const names = remotes.out.split('\n').map((s) => s.trim()).filter(Boolean);
-				const remoteName = names.includes('origin') ? 'origin' : names[0];
-				const up = await git(['-C', abs, 'rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{u}']);
-				const args = ['-C', abs, 'push'];
-				if (!up.ok) args.push('-u', remoteName, branch);
-				const res = await git(args);
-				if (!res.ok) return this.noticeErr('推送', res);
-				const report = res.out + '\n' + res.err;
-				const upToDate = report.includes('Everything up-to-date') || /is up to date/.test(report);
-				new Notice(
-					upToDate
-						? `已是最新：${shortName(r.path)}`
-						: `已推送：${shortName(r.path)}${!up.ok ? `（${branch} → ${remoteName}/${branch}，已建立跟踪）` : ''}`,
-					6000
-				);
 			} else if (op === 'updateptr') {
 				/* 前进方向：把父库记录的 gitlink 指针更新为子仓库当前 HEAD。
 				 * ① 先在父库核对指针（distinct from align 的回退方向）；
@@ -1235,15 +2115,20 @@ class SubmoduleManagerView extends ItemView {
 							self.acting = { op: 'updateptr', path: r.path };
 							self.render();
 							try {
+								const mod = self.rootModules.find((m) => m.path === r.path);
+								if (mod && isLocalSource(mod.url)) {
+									try { await self.plugin.setup().keepLocalVersion(r.path, mod.url, newSha); }
+									catch (e) { new Notice(e.message, 8000); return; }
+								}
 								// 只暂存该 gitlink 路径，不碰父库其他改动
-								const add = await self.plugin.git(['-C', route.cwdAbs, 'add', '--', route.pathspec]);
+								const add = await self.plugin.git(['-C', route.cwdAbs, '--literal-pathspecs', 'add', '--', route.pathspec]);
 								if (!add.ok) {
 									self.noticeErr('暂存父库指针', add);
 									return;
 								}
 								if (msg) {
 									// git commit -- <path>：只提交该 gitlink，父库其他已暂存改动保持原样
-									const cm = await self.plugin.git(['-C', route.cwdAbs, 'commit', '-m', msg, '--', route.pathspec]);
+									const cm = await self.plugin.git(['-C', route.cwdAbs, '--literal-pathspecs', 'commit', '-m', msg, '--', route.pathspec]);
 									if (!cm.ok) {
 										self.noticeErr('提交父库指针', cm);
 										return;
@@ -1386,6 +2271,10 @@ class SubmoduleManagerView extends ItemView {
 				/* 深度移除 = 隐藏(deinit) + 删除 .git/modules 下的 git 数据目录。
 				 * 父库侧的 .gitmodules 与 gitlink 锁定指针不动，面板仍显示"未初始化"，
 				 * 随时可重新初始化（需联网从远端重新克隆）。 */
+				if (this.rootModules.some((m) => m.path === r.path && isLocalSource(m.url))) {
+					new Notice('该子库只有本机来源。请先推送并更新父库共享地址，再深度移除。', 8000);
+					return;
+				}
 				const gd = gitdirForPath(root, r.path, this.rootModules, this.plugin.gitBinary());
 				if (!gd) {
 					new Notice('未找到该子仓库的 git 数据目录，可能已深度移除过，无需重复操作。', 6000);
@@ -1518,6 +2407,13 @@ module.exports = class SubmoduleManagerPlugin extends Plugin {
 		});
 
 		this.addSettingTab(new SMSettingTab(this.app, this));
+		this.registerEvent(this.app.workspace.on('file-menu', (menu, file) => {
+			if (!file || !file.children || file.path === '/') return;
+			menu.addItem((item) => item.setTitle('转为子仓库').setIcon('git-branch').onClick(async () => {
+				const view = await this.activateView();
+				if (view) view.wizard('add', file.path);
+			}));
+		}));
 
 		// 与 obsidian-git 联动：它广播的 workspace 事件到达时刷新视图
 		const handler = () => {
@@ -1541,14 +2437,14 @@ module.exports = class SubmoduleManagerPlugin extends Plugin {
 		// Obsidian 自动清理视图叶子，无需手动处理
 	}
 
+	setup() {
+		return new SetupGit(this.gitBinary(), this.app.vault.adapter.basePath);
+	}
+
 	async detectRepoRoot() {
-		const vaultBase = this.app.vault.adapter.basePath;
-		const r = await runGit(this.gitBinary(), ['rev-parse', '--show-toplevel'], vaultBase);
-		if (r.ok && r.out) {
-			this._repoRoot = r.out;
-			return r.out;
-		}
-		return null;
+		const state = await this.setup().location();
+		this._repoRoot = state.root || null;
+		return this._repoRoot;
 	}
 
 	gitBinary() {
@@ -1570,9 +2466,10 @@ module.exports = class SubmoduleManagerPlugin extends Plugin {
 			}
 			await leaf.setViewState({ type: VIEW_TYPE, active: true });
 		}
-		workspace.revealLeaf(leaf);
+		await workspace.revealLeaf(leaf);
+		return leaf.view;
 	}
 };
 
-// 供测试脚本取用内部纯函数（不影响插件运行）
-module.exports.__internals = { parseCustomOpeners, OPEN_APPS, normalizeRepoUrl, parseStatus };
+// 供测试脚本在隔离环境中调用内部逻辑
+module.exports.__internals = { SetupModal, parseCustomOpeners, OPEN_APPS, normalizeRepoUrl, parseStatus, SetupGit, validRemote, displayRemote, redactGit, SubmoduleManagerView };
