@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="430" viewBox="0 0 920 430">
+<rect width="920" height="430" rx="12" fill="#ffffff" stroke="none"/>
+<text x="24" y="40" font-family="-apple-system,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif" font-size="15" font-weight="700" fill="#1f2328">单仓时代</text>
+<text x="24" y="60" font-family="-apple-system,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif" font-size="11" fill="#8b949e">一个 .git 管所有：论文、笔记、图件、项目</text>
+<rect x="20" y="72" width="400" height="128" rx="9" fill="#f9fafb" stroke="#e3e6ea"/>
+<text x="36" y="96" font-family="'SF Mono','JetBrains Mono',Menlo,Consolas,monospace" font-size="11" fill="#24292f">├── 4-成果/博士论文（12 万字 + 图件 ×300）</text>
+<text x="36" y="118" font-family="'SF Mono','JetBrains Mono',Menlo,Consolas,monospace" font-size="11" fill="#24292f">├── 4-成果/项目A · 项目B 结题报告</text>
+<text x="36" y="140" font-family="'SF Mono','JetBrains Mono',Menlo,Consolas,monospace" font-size="11" fill="#24292f">├── 1-输入/文献笔记 · 2-输出/卡片 · 3-任务</text>
+<text x="36" y="162" font-family="'SF Mono','JetBrains Mono',Menlo,Consolas,monospace" font-size="11" fill="#24292f">└── .git ← 历史 1.8 GB</text>
+<text x="50" y="184" font-family="-apple-system,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif" font-size="11" fill="#24292f">二进制图件改一版存一版，仓库越滚越大</text>
+<text x="26" y="226" font-family="-apple-system,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif" font-size="11.5" fill="#c0453c">✕  想“只回滚第五章”？做不到</text>
+<text x="26" y="248" font-family="-apple-system,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif" font-size="11.5" fill="#c0453c">✕  想给某一章单独发版？做不到</text>
+<text x="26" y="270" font-family="-apple-system,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif" font-size="11.5" fill="#c0453c">✕  几千文件全量索引，Obsidian 越用越卡</text>
+<text x="26" y="292" font-family="-apple-system,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif" font-size="11.5" fill="#c0453c">✕  提交历史：论文、日记、报告一锅粥</text>
+<line x1="434" y1="200" x2="486" y2="200" stroke="#5562ea" stroke-width="2.5" marker-end="url(#arr)"/>
+<text x="460" y="188" font-family="-apple-system,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif" font-size="11.5" font-weight="700" fill="#5562ea" text-anchor="middle">拆分为子仓库</text>
+<text x="460" y="214" font-family="'SF Mono','JetBrains Mono',Menlo,Consolas,monospace" font-size="10" fill="#8b949e" text-anchor="middle">git submodule</text>
+<text x="504" y="40" font-family="-apple-system,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif" font-size="15" font-weight="700" fill="#1f2328">子仓库时代 · 一成果一仓</text>
+<text x="504" y="60" font-family="-apple-system,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif" font-size="11" fill="#8b949e">父仓库只留笔记与指针，成果各自成仓</text>
+<rect x="500" y="72" width="400" height="56" rx="9" fill="#eef0ff" stroke="#c3c8f2"/>
+<text x="514" y="94" font-family="-apple-system,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif" font-size="12.5" font-weight="700" fill="#1f2328">父仓库（主库）· 30 MB</text>
+<text x="514" y="113" font-family="-apple-system,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif" font-size="10.5" fill="#8b949e">1-输入 · 2-输出 · 3-任务 留在父仓：全文检索与双链不断</text>
+<line x1="700" y1="128" x2="700" y2="148" stroke="#9aa2b1" stroke-dasharray="4 3"/>
+<line x1="598" y1="148" x2="802" y2="148" stroke="#9aa2b1" stroke-dasharray="4 3"/>
+<line x1="598" y1="148" x2="598" y2="168" stroke="#9aa2b1" stroke-dasharray="4 3"/>
+<line x1="802" y1="148" x2="802" y2="168" stroke="#9aa2b1" stroke-dasharray="4 3"/>
+<text x="710" y="158" font-family="-apple-system,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif" font-size="10" fill="#8b949e">gitlink 指针锁定提交</text>
+<rect x="500" y="168" width="196" height="54" rx="9" fill="#f9fafb" stroke="#e3e6ea"/><text x="514" y="190" font-family="-apple-system,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif" font-size="12" font-weight="600" fill="#1f2328">第一章仓 · 绪论</text><text x="514" y="208" font-family="-apple-system,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif" font-size="10.5" fill="#8b949e">独立历史 · 独立 Release</text>
+<rect x="700" y="168" width="196" height="54" rx="9" fill="#f9fafb" stroke="#e3e6ea"/><text x="714" y="190" font-family="-apple-system,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif" font-size="12" font-weight="600" fill="#1f2328">第二章仓 · 区域地质</text><text x="714" y="208" font-family="-apple-system,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif" font-size="10.5" fill="#8b949e">独立历史 · 独立 Release</text>
+<rect x="500" y="240" width="196" height="54" rx="9" fill="#f9fafb" stroke="#e3e6ea"/><text x="514" y="262" font-family="-apple-system,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif" font-size="12" font-weight="600" fill="#1f2328">第五章仓 · 干酪根</text><text x="514" y="280" font-family="-apple-system,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif" font-size="10.5" fill="#8b949e">独立历史 · 独立 Release</text>
+<rect x="700" y="240" width="196" height="54" rx="9" fill="#f9fafb" stroke="#e3e6ea"/><text x="714" y="262" font-family="-apple-system,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif" font-size="12" font-weight="600" fill="#1f2328">项目A仓 · 结题报告</text><text x="714" y="280" font-family="-apple-system,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif" font-size="10.5" fill="#8b949e">独立历史 · 独立 Release</text>
+<text x="506" y="322" font-family="-apple-system,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif" font-size="11.5" fill="#2e8a46">✓  每章独立提交 / 发版 / 回滚，互不牵连</text>
+<text x="506" y="344" font-family="-apple-system,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif" font-size="11.5" fill="#2e8a46">✓  不动的章「隐藏」收起：磁盘与索引立刻清爽</text>
+<text x="506" y="366" font-family="-apple-system,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif" font-size="11.5" fill="#2e8a46">✓  AI 在单个成果仓里干活（issue → PR），人点按钮收尾</text>
+</svg>
