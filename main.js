@@ -311,6 +311,55 @@ class CommitModal extends Modal {
 	}
 }
 
+/* ---------------- 父库指针更新弹窗（说明可留空=只暂存） ---------------- */
+
+class PointerModal extends Modal {
+	constructor(app, name, oldSha, newSha, dirty, initial, onSubmit) {
+		super(app);
+		this.name = name;         // 子仓库短名
+		this.oldSha = oldSha;     // 父库记录的旧指针
+		this.newSha = newSha;     // 子仓库当前 HEAD
+		this.dirty = dirty;       // 子仓库未提交改动条数（仅提示）
+		this.initial = initial;   // 默认父库 commit 说明
+		this.onSubmit = onSubmit; // (message | '') => void
+	}
+
+	onOpen() {
+		this.titleEl.setText(`更新父库指针：${this.name}`);
+		this.contentEl.addClass('sm-commit');
+		this.contentEl.createEl('p', {
+			text: `父库记录的指针将从 ${shortSha(this.oldSha)} 前进到子仓库当前提交 ${shortSha(this.newSha)}。`,
+		});
+		if (this.dirty > 0) {
+			this.contentEl.createEl('p', {
+				cls: 'sm-pointer-warn',
+				text: `注意：该子仓库还有 ${this.dirty} 条未提交改动，不会被包含在本次指针更新中。`,
+			});
+		}
+		this.contentEl.createEl('p', {
+			text: '填写提交说明 = 在父库暂存该指针并提交（仅包含这个子仓库指针）；留空 = 只在父库暂存（git add），不创建父库 commit。',
+		});
+		const ta = this.contentEl.createEl('textarea', { cls: 'sm-commit-msg' });
+		ta.value = this.initial;
+		ta.placeholder = '输入父库 commit 说明（留空则只暂存，Ctrl/⌘ + Enter 直接确认）';
+		const btns = this.contentEl.createDiv({ cls: 'sm-modal-btns' });
+		btns.createEl('button', { text: '取消' }).onclick = () => this.close();
+		const btnOk = btns.createEl('button', { text: '确认更新', cls: 'mod-cta' });
+		btnOk.onclick = () => {
+			const msg = ta.value.trim();
+			this.close();
+			this.onSubmit(msg);
+		};
+		ta.addEventListener('keydown', (evt) => {
+			if ((evt.ctrlKey || evt.metaKey) && evt.key === 'Enter') btnOk.onclick();
+		});
+		setTimeout(() => {
+			ta.focus();
+			ta.select();
+		}, 50);
+	}
+}
+
 /* ---------------- 侧边栏视图 ---------------- */
 
 class SubmoduleManagerView extends ItemView {
@@ -551,8 +600,11 @@ class SubmoduleManagerView extends ItemView {
 			bPull.title = 'git pull --ff-only（在子仓库当前分支上快进）';
 			bPull.onclick = () => this.act(r, 'pull');
 			if (r.state === 'drift') {
+				const bAdv = actions.createEl('button', { text: '更新父库指针', cls: 'mod-cta' });
+				bAdv.title = '把父库记录的指针前进到子仓库当前提交（前进方向；与「对齐父库指针」的回退方向相反）';
+				bAdv.onclick = () => this.act(r, 'updateptr');
 				const bAlign = actions.createEl('button', { text: '对齐父库指针' });
-				bAlign.title = '把子仓库工作区切回父库记录的提交（本地提交仍保留在分支上）';
+				bAlign.title = '把子仓库工作区切回父库记录的提交（回退方向，本地提交仍保留在分支上）';
 				bAlign.onclick = () => this.act(r, 'align');
 			}
 			const bHide = actions.createEl('button', { text: '隐藏' });
@@ -576,7 +628,7 @@ class SubmoduleManagerView extends ItemView {
 
 	actLabel(op) {
 		return (
-			{ init: '恢复挂载', pull: '拉取更新', align: '对齐父库指针', hide: '隐藏', open: '打开文件夹', purge: '深度移除', commit: '提交', push: '推送' }[op] || op
+			{ init: '恢复挂载', pull: '拉取更新', align: '对齐父库指针', updateptr: '更新父库指针', hide: '隐藏', open: '打开文件夹', purge: '深度移除', commit: '提交', push: '推送' }[op] || op
 		);
 	}
 
@@ -706,6 +758,119 @@ class SubmoduleManagerView extends ItemView {
 						: `已推送：${shortName(r.path)}${!up.ok ? `（${branch} → ${remoteName}/${branch}，已建立跟踪）` : ''}`,
 					6000
 				);
+			} else if (op === 'updateptr') {
+				/* 前进方向：把父库记录的 gitlink 指针更新为子仓库当前 HEAD。
+				 * ① 先在父库核对指针（distinct from align 的回退方向）；
+				 * ② detached HEAD 拒绝（与提交/推送口径一致）；
+				 * ③ HEAD 尚未推送时先警告确认；
+				 * ④ 弹窗收集父库 commit 说明（留空则只暂存不提交）。 */
+				const route = this.routeFor(r.path);
+				const headRes = await git(['-C', abs, 'rev-parse', 'HEAD']);
+				if (!headRes.ok || !headRes.out) return this.noticeErr('读取子仓库 HEAD', headRes);
+				const newSha = headRes.out;
+
+				const pinRes = await git(['ls-files', '-s', '--', route.pathspec], route.cwdAbs);
+				if (!pinRes.ok) return this.noticeErr('读取父库指针', pinRes);
+				const cols = pinRes.out ? pinRes.out.split(/\s+/) : [];
+				const oldSha = cols[1] || '';
+				if (!oldSha) {
+					new Notice(`父库中没有找到 ${shortName(r.path)} 的 gitlink 记录，无法更新指针。`, 8000);
+					return;
+				}
+				if (oldSha === newSha) {
+					new Notice(`父库指针已是最新（${shortName(r.path)} @ ${shortSha(newSha)}），无需更新。`, 5000);
+					return;
+				}
+
+				const bRes = await git(['-C', abs, 'rev-parse', '--abbrev-ref', 'HEAD']);
+				const branch = bRes.ok ? bRes.out : '?';
+				if (!branch || branch === 'HEAD' || branch === '?') {
+					new Notice(`${shortName(r.path)} 处于 detached HEAD，拒绝更新指针：请先在子仓库里切换或新建分支。`, 8000);
+					return;
+				}
+
+				// 未推送检查：无 upstream 或领先 upstream → 需要用户确认
+				const up = await git(['-C', abs, 'rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{u}']);
+				let unpushed = false;
+				let upDetail = '';
+				if (!up.ok) {
+					unpushed = true;
+					upDetail = '当前分支还没有 upstream';
+				} else {
+					const ahead = await git(['-C', abs, 'rev-list', '--count', `${up.out}..HEAD`]);
+					const n = ahead.ok ? parseInt(ahead.out, 10) || 0 : 0;
+					if (n > 0) {
+						unpushed = true;
+						upDetail = `相对 ${up.out} 领先 ${n} 个提交`;
+					}
+				}
+
+				const self = this;
+				const openPointerModal = () => {
+					new PointerModal(
+						self.app,
+						shortName(r.path),
+						oldSha,
+						newSha,
+						r.dirty,
+						`更新子仓库指针：${shortName(r.path)} @ ${shortSha(newSha)}`,
+						async (msg) => {
+							self.acting = { op: 'updateptr', path: r.path };
+							self.render();
+							try {
+								// 只暂存该 gitlink 路径，不碰父库其他改动
+								const add = await self.plugin.git(['-C', route.cwdAbs, 'add', '--', route.pathspec]);
+								if (!add.ok) {
+									self.noticeErr('暂存父库指针', add);
+									return;
+								}
+								if (msg) {
+									// git commit -- <path>：只提交该 gitlink，父库其他已暂存改动保持原样
+									const cm = await self.plugin.git(['-C', route.cwdAbs, 'commit', '-m', msg, '--', route.pathspec]);
+									if (!cm.ok) {
+										self.noticeErr('提交父库指针', cm);
+										return;
+									}
+									new Notice(
+										`已更新父库指针并提交：${shortName(r.path)} ${shortSha(oldSha)} → ${shortSha(newSha)}`,
+										6000
+									);
+								} else {
+									new Notice(
+										`已暂存父库指针（未提交）：${shortName(r.path)} ${shortSha(oldSha)} → ${shortSha(newSha)}，可在父库自行提交`,
+										8000
+									);
+								}
+								if (route.cwdAbs !== root) {
+									new Notice(
+										'嵌套子仓库的指针已在其父级子仓库中更新；如该父级本身也是子仓库，请再对其点击「更新父库指针」。',
+										8000
+									);
+								}
+							} finally {
+								self.acting = null;
+							}
+							await self.refresh();
+							try {
+								const og = self.app.plugins && self.app.plugins.plugins && self.app.plugins.plugins['obsidian-git'];
+								if (og && typeof og.refresh === 'function') og.refresh();
+							} catch (e) { /* 联动失败不影响主流程 */ }
+						}
+					).open();
+				};
+
+				if (unpushed) {
+					new ConfirmModal(
+						this.app,
+						'子仓库提交尚未推送',
+						`${shortName(r.path)} 的当前提交 ${shortSha(newSha)}（分支 ${branch}）尚未推送到远端：${upDetail}。\n\n若此时更新父库指针，父库将指向远端不存在的提交，其他人克隆父库时可能拉取不到这个子仓库版本。\n\n建议先「推送」再更新指针。仍要继续吗？`,
+						openPointerModal,
+						'仍然更新'
+					).open();
+					return;
+				}
+				openPointerModal();
+				return; // 后续收尾由 Modal 回调自行完成
 			} else if (op === 'align') {
 				if (r.dirty > 0) {
 					new Notice(`${shortName(r.path)} 有 ${r.dirty} 条未提交改动，请先提交或处理后再对齐（已中止，避免丢失）。`, 6000);
