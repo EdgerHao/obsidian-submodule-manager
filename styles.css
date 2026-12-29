@@ -177,6 +177,11 @@
 	margin: 4px 0;
 }
 
+.sm-branch-select {
+	width: 100%;
+	margin: 6px 0 2px;
+}
+
 .sm-empty {
 	color: var(--text-muted);
 	padding: 24px 8px;
