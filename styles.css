@@ -232,3 +232,87 @@
 	text-align: center;
 	word-break: break-all;
 }
+
+/* 新手向导 */
+.sm-start {
+	flex-wrap: wrap;
+}
+.sm-start button {
+	font-size: var(--font-ui-smaller);
+	padding-inline: 8px;
+}
+.sm-row.sm-located {
+	border-color: var(--interactive-accent);
+}
+.sm-setup .sm-step {
+	color: var(--text-accent);
+	font-weight: var(--font-semibold);
+	overflow-wrap: anywhere;
+}
+.sm-setup .sm-tip,
+.sm-setup .sm-guide,
+.sm-setup .sm-report {
+	margin: 10px 0;
+	padding: 10px 12px;
+	background: var(--background-secondary);
+	border-radius: var(--radius-m);
+	font-size: var(--font-ui-small);
+	line-height: 1.6;
+	white-space: pre-wrap;
+	overflow-wrap: anywhere;
+}
+.sm-setup .sm-report:empty {
+	display: none;
+}
+.sm-setup .sm-report {
+	color: var(--text-error);
+}
+.sm-setup .is-alert {
+	border-inline-start: 3px solid var(--text-warning);
+}
+.sm-setup .sm-field {
+	display: block;
+	font-weight: var(--font-medium);
+	font-size: var(--font-ui-small);
+	margin-top: 12px;
+}
+.sm-setup input,
+.sm-setup select {
+	display: block;
+	width: 100%;
+	margin: 5px 0;
+}
+.sm-setup select[size] {
+	height: 10em;
+	background-image: none;
+}
+.sm-setup option {
+	padding: 4px 6px;
+}
+.sm-setup details {
+	margin-block: 8px;
+	font-size: var(--font-ui-small);
+}
+.sm-setup summary {
+	cursor: pointer;
+	color: var(--text-accent);
+}
+.sm-setup pre {
+	max-height: 12em;
+	white-space: pre-wrap;
+	overflow: auto;
+}
+.sm-setup .sm-modal-btns {
+	flex-wrap: wrap;
+}
+.sm-setup .sm-guide button,
+.sm-setup .sm-tip button {
+	margin-block: 6px;
+}
+.sm-setup.is-busy button {
+	opacity: .6;
+	pointer-events: none;
+}
+.sm-setup.is-busy .sm-report {
+	color: var(--text-muted);
+}
