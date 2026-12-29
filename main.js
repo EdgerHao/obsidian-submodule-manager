@@ -360,6 +360,35 @@ class PointerModal extends Modal {
 	}
 }
 
+/* ---------------- 分支选择弹窗（detached HEAD 恢复时多分支挑选） ---------------- */
+
+class BranchPickModal extends Modal {
+	constructor(app, name, branches, onPick) {
+		super(app);
+		this.name = name;         // 子仓库短名
+		this.branches = branches; // 可选分支名列表
+		this.onPick = onPick;     // (branch) => void
+	}
+
+	onOpen() {
+		this.titleEl.setText(`切回分支：${this.name}`);
+		this.contentEl.addClass('sm-commit');
+		this.contentEl.createEl('p', {
+			text: '该子仓库处于 detached HEAD（分离头指针），请选择要切回的分支：',
+		});
+		const sel = this.contentEl.createEl('select', { cls: 'sm-branch-select' });
+		for (const b of this.branches) sel.createEl('option', { text: b, value: b });
+		const btns = this.contentEl.createDiv({ cls: 'sm-modal-btns' });
+		btns.createEl('button', { text: '取消' }).onclick = () => this.close();
+		btns.createEl('button', { text: '切回分支', cls: 'mod-cta' }).onclick = () => {
+			const v = sel.value;
+			if (!v) return;
+			this.close();
+			this.onPick(v);
+		};
+	}
+}
+
 /* ---------------- 侧边栏视图 ---------------- */
 
 class SubmoduleManagerView extends ItemView {
@@ -599,6 +628,11 @@ class SubmoduleManagerView extends ItemView {
 			const bPull = actions.createEl('button', { text: '拉取更新' });
 			bPull.title = 'git pull --ff-only（在子仓库当前分支上快进）';
 			bPull.onclick = () => this.act(r, 'pull');
+			if (r.branch === 'HEAD') {
+				const bRestore = actions.createEl('button', { text: '切回分支', cls: 'mod-cta' });
+				bRestore.title = '该子仓库处于分离头指针（detached HEAD，如对齐父库指针后），切回本地分支以恢复正常提交/推送';
+				bRestore.onclick = () => this.act(r, 'checkoutbranch');
+			}
 			if (r.state === 'drift') {
 				const bAdv = actions.createEl('button', { text: '更新父库指针', cls: 'mod-cta' });
 				bAdv.title = '把父库记录的指针前进到子仓库当前提交（前进方向；与「对齐父库指针」的回退方向相反）';
@@ -628,7 +662,7 @@ class SubmoduleManagerView extends ItemView {
 
 	actLabel(op) {
 		return (
-			{ init: '恢复挂载', pull: '拉取更新', align: '对齐父库指针', updateptr: '更新父库指针', hide: '隐藏', open: '打开文件夹', purge: '深度移除', commit: '提交', push: '推送' }[op] || op
+			{ init: '恢复挂载', pull: '拉取更新', align: '对齐父库指针', updateptr: '更新父库指针', checkoutbranch: '切回分支', hide: '隐藏', open: '打开文件夹', purge: '深度移除', commit: '提交', push: '推送' }[op] || op
 		);
 	}
 
@@ -871,6 +905,78 @@ class SubmoduleManagerView extends ItemView {
 				}
 				openPointerModal();
 				return; // 后续收尾由 Modal 回调自行完成
+			} else if (op === 'checkoutbranch') {
+				/* detached HEAD 恢复出口：只在分离头指针时出现（对齐父库指针 / 初始化后）。
+				 * 目标分支按优先级：reflog 最近切出的本地分支 → 唯一本地分支 → 弹窗选本地分支
+				 * → 本地无分支时从远端分支创建跟踪分支。普通 checkout，不 reset --hard。 */
+				const finish = async () => {
+					await this.refresh();
+					try {
+						const og = this.app.plugins && this.app.plugins.plugins && this.app.plugins.plugins['obsidian-git'];
+						if (og && typeof og.refresh === 'function') og.refresh();
+					} catch (e) { /* 联动失败不影响主流程 */ }
+				};
+				const self = this;
+				const doCheckout = async (branchName) => {
+					self.acting = { op: 'checkoutbranch', path: r.path };
+					self.render();
+					try {
+						const res = await self.plugin.git(['-C', abs, 'checkout', branchName]);
+						if (!res.ok) {
+							self.noticeErr(`切回分支 ${branchName}`, res);
+							return;
+						}
+						new Notice(`已切回分支：${shortName(r.path)} → ${branchName}`, 6000);
+					} finally {
+						self.acting = null;
+					}
+					await finish();
+				};
+
+				const bList = await git(['-C', abs, 'for-each-ref', '--format=%(refname:short)', 'refs/heads']);
+				const localBranches = bList.ok ? bList.out.split('\n').map((s) => s.trim()).filter(Boolean) : [];
+
+				let target = '';
+				// ① reflog 最近一次 "checkout: moving from <branch> to <sha>"，且该本地分支仍存在
+				const reflog = await git(['-C', abs, 'reflog', '-n', '30', '--format=%gs']);
+				if (reflog.ok) {
+					for (const line of reflog.out.split('\n')) {
+						const m = line.trim().match(/^checkout: moving from (.+?) to /);
+						if (m && localBranches.includes(m[1])) {
+							target = m[1];
+							break;
+						}
+					}
+				}
+				// ② 唯一本地分支
+				if (!target && localBranches.length === 1) target = localBranches[0];
+				// ③ 多本地分支 → 弹窗选择
+				if (!target && localBranches.length > 1) {
+					new BranchPickModal(this.app, shortName(r.path), localBranches, (b) => doCheckout(b)).open();
+					return;
+				}
+				// ④ 本地无分支 → 从远端分支创建本地跟踪分支（git checkout <name> 会 DWIM 建跟踪）
+				if (!target && localBranches.length === 0) {
+					const rList = await git(['-C', abs, 'for-each-ref', '--format=%(refname:short)', 'refs/remotes']);
+					const remoteNames = rList.ok ? rList.out.split('\n').map((s) => s.trim()).filter((s) => s && s.includes('/') && !/\/HEAD$/.test(s)) : [];
+					const candidates = [...new Set(remoteNames.map((s) => s.replace(/^[^/]+\//, '')))];
+					if (!candidates.length) {
+						new Notice(`子仓库 ${shortName(r.path)} 没有任何本地或远端分支，无法切回；请先在子仓库里创建分支。`, 8000);
+						return;
+					}
+					if (candidates.length === 1) {
+						await doCheckout(candidates[0]);
+						return;
+					}
+					new BranchPickModal(this.app, shortName(r.path), candidates, (b) => doCheckout(b)).open();
+					return;
+				}
+				if (!target) {
+					new Notice(`无法确定 ${shortName(r.path)} 要切回的分支，请在子仓库里手动 checkout。`, 6000);
+					return;
+				}
+				await doCheckout(target);
+				return; // doCheckout 内部已刷新
 			} else if (op === 'align') {
 				if (r.dirty > 0) {
 					new Notice(`${shortName(r.path)} 有 ${r.dirty} 条未提交改动，请先提交或处理后再对齐（已中止，避免丢失）。`, 6000);
