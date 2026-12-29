@@ -171,6 +171,12 @@
 	font-size: 13px;
 }
 
+.sm-pointer-warn {
+	color: var(--text-warning, #d99f1d);
+	font-size: 12px;
+	margin: 4px 0;
+}
+
 .sm-empty {
 	color: var(--text-muted);
 	padding: 24px 8px;

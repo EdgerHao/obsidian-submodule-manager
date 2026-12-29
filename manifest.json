@@ -1,9 +1,9 @@
 {
   "id": "submodule-manager",
   "name": "Submodule Manager",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "minAppVersion": "1.4.0",
-  "description": "在右侧边栏直观管理 git 子仓库：状态总览、提交/推送、初始化拉取、隐藏/恢复、指针对齐。与 Git (obsidian-git) 插件事件联动。",
+  "description": "在右侧边栏直观管理 git 子仓库：状态总览、提交/推送、初始化拉取、隐藏/恢复、指针更新与对齐。与 Git (obsidian-git) 插件事件联动。",
   "author": "EdgerHao",
   "authorUrl": "https://github.com/EdgerHao",
   "isDesktopOnly": true
