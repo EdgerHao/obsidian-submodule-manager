@@ -85,6 +85,7 @@ function parseStatus(out) {
 			files: 0,
 			dirty: 0,
 			pinned: '',
+			webUrl: '',
 		});
 	}
 	return rows;
@@ -93,6 +94,61 @@ function parseStatus(out) {
 function shortName(p) {
 	const parts = p.split('/');
 	return parts[parts.length - 1] || p;
+}
+
+/* 把各种 git remote URL 规范化为可在浏览器打开的仓库网页地址。
+ * 支持：git@host:user/repo.git、ssh://git@host[:port]/user/repo.git、
+ *       git://host/...、https://user:token@host/... 等；
+ * 本地路径 / file:// / 无法识别为网页地址时返回 ''（不渲染链接）。 */
+function normalizeRepoUrl(raw) {
+	if (!raw) return '';
+	let s = String(raw).trim();
+	if (!s) return '';
+	if (/^file:\/\//i.test(s)) return '';
+	// 本地绝对/相对路径（含 Windows 盘符），不是远程仓库
+	if (/^(\/|~|\.\.?\/|[A-Za-z]:[\\/])/.test(s)) return '';
+
+	let host = '';
+	let pathPart = '';
+	let scheme = 'https';
+
+	// scp-like: [user@]host:path（排除 URL 协议形式）
+	const scp = s.match(/^(?:[^@/\s]+@)?([^:/\s]+):(.+)$/);
+	if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(s) && scp) {
+		host = scp[1];
+		pathPart = scp[2];
+	} else {
+		try {
+			const u = new URL(s);
+			if (u.protocol === 'ssh:' || u.protocol === 'git:') scheme = 'https';
+			else if (u.protocol === 'http:') scheme = 'http';
+			else if (u.protocol === 'https:') scheme = 'https';
+			else return '';
+			host = u.host;
+			pathPart = u.pathname;
+		} catch (e) {
+			return '';
+		}
+	}
+
+	pathPart = pathPart.replace(/^\/+/, '').replace(/\/+$/, '').replace(/\.git$/i, '');
+	if (!host || !pathPart) return '';
+	return `${scheme}://${host}/${pathPart}`;
+}
+
+/* 在系统默认浏览器打开外部链接（Obsidian 桌面端优先 Electron shell） */
+function openInBrowser(url) {
+	if (!url) return;
+	try {
+		const electron = require('electron');
+		if (electron && electron.shell && typeof electron.shell.openExternal === 'function') {
+			electron.shell.openExternal(url);
+			return;
+		}
+	} catch (e) { /* 回退 window.open */ }
+	try {
+		window.open(url, '_blank');
+	} catch (e) { /* 打开失败静默 */ }
 }
 
 /* 解析根仓库 .gitmodules，建立 name ↔ path 映射
@@ -401,6 +457,7 @@ class SubmoduleManagerView extends ItemView {
 		this.error = null;
 		this.loading = false;
 		this.acting = null; // { op, path }
+		this.filter = 'all'; // 状态筛选：all | mounted | hidden | uninit | drift
 		this._debounceTimer = null;
 	}
 
@@ -463,6 +520,17 @@ class SubmoduleManagerView extends ItemView {
 								? await this.plugin.git(['--git-dir', gd, 'cat-file', '-e', row.sha + '^{commit}'])
 								: { ok: false };
 							row.offKind = chk.ok ? 'local' : 'remote';
+							// 仓库网页地址：优先 git 数据里的 origin，取不到再回退 .gitmodules 的 url
+							let rawUrl = '';
+							if (gd) {
+								const u = await this.plugin.git(['--git-dir', gd, 'config', '--get', 'remote.origin.url']);
+								if (u.ok && u.out) rawUrl = u.out;
+							}
+							if (!rawUrl) {
+								const mod = this.rootModules.find((m) => m.path === row.path);
+								if (mod && mod.url) rawUrl = mod.url;
+							}
+							row.webUrl = normalizeRepoUrl(rawUrl);
 							continue;
 						}
 						const abs = path.join(root, row.path);
@@ -477,6 +545,16 @@ class SubmoduleManagerView extends ItemView {
 							const cols = p.ok ? p.out.split(/\s+/) : [];
 							row.pinned = cols[1] || '';
 						}
+						// 仓库网页地址：origin 优先，否则首个 remote
+						let rawUrl = '';
+						const remNames = await this.plugin.git(['-C', abs, 'remote'], root);
+						if (remNames.ok && remNames.out) {
+							const names = remNames.out.split('\n').map((s) => s.trim()).filter(Boolean);
+							const pick = names.includes('origin') ? 'origin' : names[0];
+							const u = await this.plugin.git(['-C', abs, 'remote', 'get-url', pick], root);
+							if (u.ok && u.out) rawUrl = u.out;
+						}
+						row.webUrl = normalizeRepoUrl(rawUrl);
 					}
 				}
 			}
@@ -512,25 +590,44 @@ class SubmoduleManagerView extends ItemView {
 			el.createDiv({ cls: 'sm-sub', text: this.repoRoot });
 		}
 
-		/* 汇总 + 工具条 */
+		/* 汇总（可点击筛选）+ 工具条 */
 		const mounted = this.rows.filter((r) => r.state !== 'off');
 		const offLocal = this.rows.filter((r) => r.state === 'off' && r.offKind === 'local');
 		const offRemote = this.rows.filter((r) => r.state === 'off' && r.offKind !== 'local');
 		const off = [...offLocal, ...offRemote];
 		const drift = this.rows.filter((r) => r.state === 'drift');
-		el.createDiv({
-			cls: 'sm-summary',
-			text: `共 ${this.rows.length} 个：挂载 ${mounted.length} · 已隐藏 ${offLocal.length} · 未初始化 ${offRemote.length} · 指针漂移 ${drift.length}`,
-		});
+		const filterDefs = [
+			{ key: 'all', label: '全部', title: '显示全部子仓库' },
+			{ key: 'mounted', label: `挂载 ${mounted.length}`, title: '只显示已挂载的子仓库' },
+			{ key: 'hidden', label: `已隐藏 ${offLocal.length}`, title: '只显示已隐藏（本地可恢复）的子仓库' },
+			{ key: 'uninit', label: `未初始化 ${offRemote.length}`, title: '只显示未初始化（需联网）的子仓库' },
+			{ key: 'drift', label: `指针漂移 ${drift.length}`, title: '只显示指针漂移的子仓库' },
+		];
+		const summary = el.createDiv({ cls: 'sm-summary' });
+		summary.createSpan({ cls: 'sm-filter-label', text: `共 ${this.rows.length} 个：` });
+		for (const f of filterDefs) {
+			const btn = summary.createEl('button', {
+				cls: 'sm-filter' + (this.filter === f.key ? ' is-active' : ''),
+				text: f.label,
+				attr: { title: f.title + '（再次点击当前分类可取消筛选）' },
+			});
+			btn.onclick = () => {
+				this.filter = this.filter === f.key && f.key !== 'all' ? 'all' : f.key;
+				this.render();
+			};
+		}
 
+		/* 批量按钮随当前筛选联动：已隐藏/未初始化筛选下只作用于该分类，其余情况沿用全部未挂载项 */
+		const offScoped = this.filter === 'hidden' ? offLocal : this.filter === 'uninit' ? offRemote : off;
 		const toolbar = el.createDiv({ cls: 'sm-toolbar' });
-		if (off.length > 1) {
+		if (offScoped.length > 1) {
+			const hasRemote = offScoped.some((r) => r.offKind !== 'local');
 			const bAll = toolbar.createEl('button', {
-				text: offRemote.length > 0 ? '全部初始化' : '全部取消隐藏',
+				text: hasRemote ? '全部初始化' : '全部取消隐藏',
 				cls: 'mod-cta',
 			});
 			bAll.title = '依次恢复所有未挂载的子仓库（本地优先，需联网的会走远端克隆）';
-			bAll.onclick = () => this.actAll(off, 'init');
+			bAll.onclick = () => this.actAll(offScoped, 'init');
 		}
 
 		if (this.acting) {
@@ -540,12 +637,25 @@ class SubmoduleManagerView extends ItemView {
 			});
 		}
 
-		/* 行 */
+		/* 行（按当前筛选渲染） */
+		const visibleRows = this.rows.filter((r) => {
+			if (this.filter === 'mounted') return r.state !== 'off';
+			if (this.filter === 'hidden') return r.state === 'off' && r.offKind === 'local';
+			if (this.filter === 'uninit') return r.state === 'off' && r.offKind !== 'local';
+			if (this.filter === 'drift') return r.state === 'drift';
+			return true;
+		});
 		const list = el.createDiv({ cls: 'sm-list' });
 		if (!this.rows.length && !this.loading) {
 			list.createDiv({ cls: 'sm-empty', text: '没有读取到子仓库。' });
+		} else if (!visibleRows.length && !this.loading) {
+			const labelMap = { mounted: '挂载', hidden: '已隐藏', uninit: '未初始化', drift: '指针漂移' };
+			list.createDiv({
+				cls: 'sm-empty',
+				text: `当前没有「${labelMap[this.filter] || this.filter}」状态的子仓库。`,
+			});
 		}
-		for (const r of this.rows) this.renderRow(list, r);
+		for (const r of visibleRows) this.renderRow(list, r);
 	}
 
 	/* 嵌套子仓库路由：根仓库的 submodule 命令不认识嵌套路径（如 龙虾工作区/openscreen），
@@ -585,7 +695,19 @@ class SubmoduleManagerView extends ItemView {
 	renderRow(container, r) {
 		const row = container.createDiv({ cls: 'sm-row' + (r.state === 'off' ? ' is-off' : '') });
 		const top = row.createDiv({ cls: 'sm-row-top' });
-		top.createDiv({ cls: 'sm-name', text: shortName(r.path) });
+		const nameEl = top.createDiv({ cls: 'sm-name' });
+		if (r.webUrl) {
+			const link = nameEl.createEl('a', { cls: 'sm-name-link', text: shortName(r.path) });
+			link.href = r.webUrl;
+			link.title = `${r.webUrl}\n点击在默认浏览器打开仓库网页`;
+			link.onclick = (evt) => {
+				evt.preventDefault();
+				evt.stopPropagation();
+				openInBrowser(r.webUrl);
+			};
+		} else {
+			nameEl.setText(shortName(r.path));
+		}
 		const chips = top.createDiv({ cls: 'sm-chips' });
 		if (r.state === 'ok') chips.createSpan({ cls: 'sm-chip is-ok', text: '已挂载' });
 		if (r.state === 'off' && r.offKind === 'local')
