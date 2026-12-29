@@ -164,6 +164,13 @@
 	margin-top: 12px;
 }
 
+.sm-commit-msg {
+	width: 100%;
+	min-height: 96px;
+	resize: vertical;
+	font-size: 13px;
+}
+
 .sm-empty {
 	color: var(--text-muted);
 	padding: 24px 8px;
