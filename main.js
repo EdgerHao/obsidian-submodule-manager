@@ -273,6 +273,44 @@ class ConfirmModal extends Modal {
 	}
 }
 
+/* ---------------- 提交备注输入框（必填，空备注禁止提交） ---------------- */
+
+class CommitModal extends Modal {
+	constructor(app, name, dirty, onSubmit) {
+		super(app);
+		this.name = name;         // 子仓库短名（标题用）
+		this.dirty = dirty;       // 未提交改动条数
+		this.onSubmit = onSubmit; // (message) => void
+	}
+
+	onOpen() {
+		this.titleEl.setText(`提交子仓库：${this.name}`);
+		this.contentEl.addClass('sm-commit');
+		this.contentEl.createEl('p', {
+			text: `将执行 git add -A（含未跟踪与已删除文件）后提交这 ${this.dirty} 条改动。请输入 commit 备注（必填）：`,
+		});
+		const ta = this.contentEl.createEl('textarea', { cls: 'sm-commit-msg' });
+		ta.placeholder = '输入 commit 备注…（Ctrl/⌘ + Enter 直接提交）';
+		const btns = this.contentEl.createDiv({ cls: 'sm-modal-btns' });
+		btns.createEl('button', { text: '取消' }).onclick = () => this.close();
+		const btnOk = btns.createEl('button', { text: '提交', cls: 'mod-cta' });
+		btnOk.disabled = true;
+		btnOk.onclick = () => {
+			const msg = ta.value.trim();
+			if (!msg) return;
+			this.close();
+			this.onSubmit(msg);
+		};
+		ta.addEventListener('input', () => {
+			btnOk.disabled = !ta.value.trim();
+		});
+		ta.addEventListener('keydown', (evt) => {
+			if ((evt.ctrlKey || evt.metaKey) && evt.key === 'Enter' && ta.value.trim()) btnOk.onclick();
+		});
+		setTimeout(() => ta.focus(), 50);
+	}
+}
+
 /* ---------------- 侧边栏视图 ---------------- */
 
 class SubmoduleManagerView extends ItemView {
@@ -527,12 +565,18 @@ class SubmoduleManagerView extends ItemView {
 			bPurge.title =
 				'删除工作区 + git 数据（.git/modules），彻底释放磁盘；父库记录保留，随时可重新初始化（需联网重新克隆）';
 			bPurge.onclick = () => this.act(r, 'purge');
+			const bCommit = actions.createEl('button', { text: '提交' });
+			bCommit.title = '弹出备注输入框后 git add -A && git commit';
+			bCommit.onclick = () => this.act(r, 'commit');
+			const bPush = actions.createEl('button', { text: '推送' });
+			bPush.title = 'git push（无上游分支时自动建立跟踪）';
+			bPush.onclick = () => this.act(r, 'push');
 		}
 	}
 
 	actLabel(op) {
 		return (
-			{ init: '恢复挂载', pull: '拉取更新', align: '对齐父库指针', hide: '隐藏', open: '打开文件夹', purge: '深度移除' }[op] || op
+			{ init: '恢复挂载', pull: '拉取更新', align: '对齐父库指针', hide: '隐藏', open: '打开文件夹', purge: '深度移除', commit: '提交', push: '推送' }[op] || op
 		);
 	}
 
@@ -589,6 +633,79 @@ class SubmoduleManagerView extends ItemView {
 				const res = await git(['-C', abs, 'pull', '--ff-only']);
 				if (!res.ok) return this.noticeErr('拉取', res);
 				new Notice(res.out.includes('Already up to date') ? `已是最新：${shortName(r.path)}` : `已拉取：${shortName(r.path)}`);
+			} else if (op === 'commit') {
+				/* 弹窗收集备注（必填）→ git add -A + git commit。
+				 * detached HEAD 时拒绝：游离提交不属于任何分支，后续无法推送、
+				 * 深度移除的安全检查③也会拦截，故在这里先挡下。 */
+				const bRes = await git(['-C', abs, 'rev-parse', '--abbrev-ref', 'HEAD']);
+				const branchNow = bRes.ok ? bRes.out : '?';
+				if (!branchNow || branchNow === 'HEAD' || branchNow === '?') {
+					new Notice(`${shortName(r.path)} 处于 detached HEAD 或分支异常，提交会产生游离提交；请先在子仓库里切换/新建分支。`, 8000);
+					return;
+				}
+				const st = await git(['-C', abs, 'status', '--porcelain', '-uall']);
+				if (!st.ok) return this.noticeErr('读取改动', st);
+				const dirtyNow = countLines(st.out);
+				if (!dirtyNow) {
+					new Notice(`${shortName(r.path)} 没有可提交的改动。`);
+					return;
+				}
+				const self = this;
+				new CommitModal(this.app, shortName(r.path), dirtyNow, async (msg) => {
+					self.acting = { op: 'commit', path: r.path };
+					self.render();
+					try {
+						const add = await git(['-C', abs, 'add', '-A']);
+						if (!add.ok) {
+							self.noticeErr('暂存改动', add);
+							return;
+						}
+						const cm = await git(['-C', abs, 'commit', '-m', msg]);
+						if (!cm.ok) {
+							// 典型失败：子仓库未配置 user.name / user.email，git 报错原文会给出指引
+							self.noticeErr('提交', cm);
+							return;
+						}
+						const head = await git(['-C', abs, 'rev-parse', '--short', 'HEAD']);
+						new Notice(`已提交：${shortName(r.path)} @ ${head.ok ? head.out : '?'}`, 6000);
+					} finally {
+						self.acting = null;
+					}
+					await self.refresh();
+					try {
+						const og = self.app.plugins && self.app.plugins.plugins && self.app.plugins.plugins['obsidian-git'];
+						if (og && typeof og.refresh === 'function') og.refresh();
+					} catch (e) { /* 联动失败不影响主流程 */ }
+				}).open();
+				return; // 后续收尾由 Modal 回调自行完成
+			} else if (op === 'push') {
+				/* git push；无上游分支时自动 -u 建立跟踪；detached / 无远端友好拦截。 */
+				const bRes = await git(['-C', abs, 'rev-parse', '--abbrev-ref', 'HEAD']);
+				const branch = bRes.ok ? bRes.out : '?';
+				if (!branch || branch === 'HEAD' || branch === '?') {
+					new Notice(`${shortName(r.path)} 处于 detached HEAD，无法推送；请先在子仓库里切换或新建分支。`, 8000);
+					return;
+				}
+				const remotes = await git(['-C', abs, 'remote']);
+				if (!remotes.ok || !remotes.out) {
+					new Notice(`${shortName(r.path)} 未配置远端，无法推送。`, 6000);
+					return;
+				}
+				const names = remotes.out.split('\n').map((s) => s.trim()).filter(Boolean);
+				const remoteName = names.includes('origin') ? 'origin' : names[0];
+				const up = await git(['-C', abs, 'rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{u}']);
+				const args = ['-C', abs, 'push'];
+				if (!up.ok) args.push('-u', remoteName, branch);
+				const res = await git(args);
+				if (!res.ok) return this.noticeErr('推送', res);
+				const report = res.out + '\n' + res.err;
+				const upToDate = report.includes('Everything up-to-date') || /is up to date/.test(report);
+				new Notice(
+					upToDate
+						? `已是最新：${shortName(r.path)}`
+						: `已推送：${shortName(r.path)}${!up.ok ? `（${branch} → ${remoteName}/${branch}，已建立跟踪）` : ''}`,
+					6000
+				);
 			} else if (op === 'align') {
 				if (r.dirty > 0) {
 					new Notice(`${shortName(r.path)} 有 ${r.dirty} 条未提交改动，请先提交或处理后再对齐（已中止，避免丢失）。`, 6000);
