@@ -13,7 +13,7 @@
  *   - 本插件完成子仓库操作后，若 obsidian-git 在运行则尝试触发其刷新（guarded 调用）。
  */
 
-const { Plugin, ItemView, Notice, PluginSettingTab, Setting, Modal } = require('obsidian');
+const { Plugin, ItemView, Notice, PluginSettingTab, Setting, Modal, Menu } = require('obsidian');
 const { execFile, spawn } = require('child_process');
 const fs = require('fs');
 const path = require('path');
@@ -26,6 +26,26 @@ const DEFAULT_SETTINGS = {
 	recursiveInit: true,      // 初始化/恢复时递归初始化嵌套子仓库
 	autoPopOnRestore: true,   // 恢复时自动还原隐藏前 stash 的改动
 	autoRefreshOnGitEvents: true, // 监听 obsidian-git 事件自动刷新
+	openWith: {
+		finder: true,  // 系统文件管理器（原「打开」行为）
+		vscode: true,  // VS Code（探测到 /Applications 才显示）
+		cursor: true,  // Cursor（同上）
+		warp: false,   // Warp 终端（可选，非 Git 工具，默认关）
+		orca: true,    // Orca（CLI 适配器）
+	},
+	orcaCliPath: '',          // orca 可执行文件路径；留空按常见安装位置探测
+	customOpeners: '',        // 自定义打开命令，每行：显示名|可执行文件|参数1|参数2|…（{path} 占位）
+};
+
+/* 「打开」按钮支持的外部应用定义。
+ * macApp 应用走 `open -a <应用名> <目录>`（LaunchServices，不依赖 GUI 进程 PATH）；
+ * probe 用于探测是否安装（缺失时菜单自动隐藏）；orca 走专用 CLI 适配器。 */
+const OPEN_APPS = {
+	finder: { label: '文件管理器' },
+	vscode: { label: 'VS Code', macApp: 'Visual Studio Code', probe: '/Applications/Visual Studio Code.app' },
+	cursor: { label: 'Cursor', macApp: 'Cursor', probe: '/Applications/Cursor.app' },
+	warp: { label: 'Warp', macApp: 'Warp', probe: '/Applications/Warp.app' },
+	orca: { label: 'Orca' },
 };
 
 /* ---------------- git 执行封装 ---------------- */
@@ -149,6 +169,41 @@ function openInBrowser(url) {
 	try {
 		window.open(url, '_blank');
 	} catch (e) { /* 打开失败静默 */ }
+}
+
+/* 通用外部命令执行器（execFile 参数数组，不经过 shell；与 runGit 同构但可设超时） */
+function runProcess(bin, args, timeoutMs) {
+	return new Promise((resolve) => {
+		execFile(
+			bin,
+			args,
+			{ timeout: timeoutMs || 15000, maxBuffer: 10 * 1024 * 1024, windowsHide: true, encoding: 'utf8' },
+			(err, stdout, stderr) => {
+				resolve({
+					ok: !err,
+					out: (stdout || '').trim(),
+					err: ((stderr || '') || (err ? String(err.message || err) : '')).trim(),
+				});
+			}
+		);
+	});
+}
+
+/* 解析自定义打开命令（customOpeners 设置）。
+ * 每行一条，竖线分段：显示名|可执行文件|参数1|参数2|…
+ * 参数里的 {path} 由调用方替换为子仓库绝对路径；整个命令用参数数组 spawn，
+ * 不经过 shell，因此路径含中文/空格无需引号转义。 */
+function parseCustomOpeners(text) {
+	const out = [];
+	if (!text) return out;
+	for (const rawLine of String(text).split('\n')) {
+		const t = rawLine.trim();
+		if (!t || t.startsWith('#')) continue;
+		const parts = t.split('|').map((s) => s.trim()).filter((s) => s.length > 0);
+		if (parts.length < 2) continue; // 至少要有 显示名|可执行文件
+		out.push({ name: parts[0], cmd: parts[1], args: parts.slice(2), index: out.length });
+	}
+	return out;
 }
 
 /* 解析根仓库 .gitmodules，建立 name ↔ path 映射
@@ -299,6 +354,56 @@ class SMSettingTab extends PluginSettingTab {
 					await this.plugin.saveSettings();
 				})
 			);
+
+		/* ---- 外部打开方式（「打开」按钮菜单）---- */
+		containerEl.createEl('h4', { text: '外部打开方式' });
+
+		const owToggle = (key, name, desc) => {
+			new Setting(containerEl)
+				.setName(name)
+				.setDesc(desc)
+				.addToggle((t) =>
+					t.setValue(!!(this.plugin.settings.openWith || {})[key]).onChange(async (v) => {
+						this.plugin.settings.openWith[key] = v;
+						await this.plugin.saveSettings();
+					})
+				);
+		};
+		owToggle('finder', '菜单显示「文件管理器」', '原「打开」按钮行为：macOS 访达 / Windows 资源管理器 / Linux xdg-open。');
+		owToggle('vscode', 'VS Code', 'macOS 通过 open -a "Visual Studio Code" 打开子仓库目录；未检测到应用安装时菜单自动隐藏。');
+		owToggle('cursor', 'Cursor', 'macOS 通过 open -a Cursor 打开子仓库目录；未检测到应用安装时菜单自动隐藏。');
+		owToggle('warp', 'Warp 终端（可选）', '终端应用而非 Git 工具，open -a Warp 在该目录开新终端；默认关闭。');
+		owToggle('orca', 'Orca（CLI 适配器）', '已注册的项目直接新窗口打开；未注册时先确认再 orca repo add 注册并打开。未找到 orca CLI 时菜单自动隐藏。');
+
+		new Setting(containerEl)
+			.setName('orca 可执行文件路径')
+			.setDesc('留空按 /usr/local/bin/orca、/opt/homebrew/bin/orca 顺序探测。')
+			.addText((t) =>
+				t.setPlaceholder('/usr/local/bin/orca')
+					.setValue(this.plugin.settings.orcaCliPath || '')
+					.onChange(async (v) => {
+						this.plugin.settings.orcaCliPath = v.trim();
+						await this.plugin.saveSettings();
+					})
+			);
+
+		new Setting(containerEl)
+			.setName('自定义打开命令')
+			.setDesc(
+				'每行一条，竖线分段：显示名|可执行文件|参数1|参数2|…，参数里的 {path} 会替换为子仓库绝对路径。' +
+					'整个命令用参数数组直接 spawn（不经过 shell），中文/空格路径无需引号转义；可执行文件请填绝对路径（Obsidian 的 PATH 很精简，别依赖 code、orca 等裸命令）。' +
+					'以 # 开头的行忽略。示例：Code CLI|/Applications/Visual Studio Code.app/Contents/Resources/app/bin/code|{path}'
+			)
+			.addTextArea((t) => {
+				t.setPlaceholder('# 显示名|可执行文件|参数…\nFork|/Applications/Fork.app/Contents/MacOS/Fork|{path}');
+				t.setValue(this.plugin.settings.customOpeners || '');
+				t.onChange(async (v) => {
+					this.plugin.settings.customOpeners = v;
+					await this.plugin.saveSettings();
+				});
+				t.inputEl.rows = 4;
+				t.inputEl.style.width = '100%';
+			});
 	}
 }
 
@@ -766,9 +871,32 @@ class SubmoduleManagerView extends ItemView {
 			const bHide = actions.createEl('button', { text: '隐藏' });
 			bHide.title = 'stash 未提交改动后 git submodule deinit，释放磁盘并停止索引';
 			bHide.onclick = () => this.act(r, 'hide');
-			const bOpen = actions.createEl('button', { text: '打开' });
-			bOpen.title = '在系统文件管理器中打开该目录';
-			bOpen.onclick = () => this.act(r, 'open');
+			const openApps = this.availableOpenApps();
+			if (openApps.length) {
+				const bOpen = actions.createEl('button', { text: '打开' });
+				bOpen.title =
+					openApps.length > 1
+						? '选择用哪个软件打开该目录（' + openApps.map((a) => a.label).join(' / ') + '）'
+						: `用 ${openApps[0].label} 打开该目录`;
+				bOpen.onclick = (evt) => {
+					const apps = this.availableOpenApps(); // 点击时实时取，应用增删后菜单不过期
+					if (!apps.length) return;
+					if (apps.length === 1) {
+						// 只剩一种方式：不弹菜单直接执行（文件管理器=原行为）
+						this.act(r, apps[0].id === 'finder' ? 'open' : 'openwith:' + apps[0].id);
+						return;
+					}
+					const menu = new Menu();
+					for (const a of apps) {
+						menu.addItem((item) =>
+							item
+								.setTitle(a.id === 'finder' ? '在文件管理器中打开' : `用 ${a.label} 打开`)
+								.onClick(() => this.act(r, a.id === 'finder' ? 'open' : 'openwith:' + a.id))
+						);
+					}
+					menu.showAtMouseEvent(evt);
+				};
+			}
 			const bPurge = actions.createEl('button', { text: '深度移除' });
 			bPurge.title =
 				'删除工作区 + git 数据（.git/modules），彻底释放磁盘；父库记录保留，随时可重新初始化（需联网重新克隆）';
@@ -783,6 +911,12 @@ class SubmoduleManagerView extends ItemView {
 	}
 
 	actLabel(op) {
+		if (op && op.indexOf('openwith:') === 0) {
+			const id = op.slice('openwith:'.length);
+			const custom = id.indexOf('custom:') === 0 ? parseCustomOpeners(this.plugin.settings.customOpeners)[parseInt(id.slice(7), 10)] : null;
+			const label = custom ? custom.name : (OPEN_APPS[id] || {}).label || id;
+			return `用 ${label} 打开`;
+		}
 		return (
 			{ init: '恢复挂载', pull: '拉取更新', align: '对齐父库指针', updateptr: '更新父库指针', checkoutbranch: '切回分支', hide: '隐藏', open: '打开文件夹', purge: '深度移除', commit: '提交', push: '推送' }[op] || op
 		);
@@ -790,6 +924,133 @@ class SubmoduleManagerView extends ItemView {
 
 	noticeErr(prefix, r) {
 		new Notice(`${prefix}失败：${(r.err || '未知错误').slice(0, 400)}`, 8000);
+	}
+
+	/* 当前可用的外部打开方式（设置开关 + 安装探测；未安装/未启用的不出现） */
+	availableOpenApps() {
+		const ow = this.plugin.settings.openWith || {};
+		const out = [];
+		if (ow.finder !== false) out.push({ id: 'finder', label: '文件管理器' });
+		if (process.platform === 'darwin') {
+			for (const id of ['vscode', 'cursor', 'warp']) {
+				const def = OPEN_APPS[id];
+				if (ow[id] && def.probe && fs.existsSync(def.probe)) out.push({ id, label: def.label });
+			}
+		}
+		if (ow.orca && this.resolveOrcaCli()) out.push({ id: 'orca', label: 'Orca' });
+		for (const c of parseCustomOpeners(this.plugin.settings.customOpeners)) {
+			// 绝对路径且不存在 → 静默隐藏；相对路径假定依赖 PATH，失败时由 Notice 透出
+			if (path.isAbsolute(c.cmd) && !fs.existsSync(c.cmd)) continue;
+			out.push({ id: `custom:${c.index}`, label: c.name });
+		}
+		return out;
+	}
+
+	/* 解析 orca CLI 路径：设置优先，其次常见安装位置；都找不到返回 ''（菜单隐藏该项） */
+	resolveOrcaCli() {
+		const candidates = [];
+		const cfg = (this.plugin.settings.orcaCliPath || '').trim();
+		if (cfg) candidates.push(cfg);
+		candidates.push('/usr/local/bin/orca', '/opt/homebrew/bin/orca');
+		for (const c of candidates) {
+			if (c && fs.existsSync(c)) return c;
+		}
+		return cfg ? cfg : ''; // 配置了但不存在仍返回配置值，让错误透出而不是静默隐藏
+	}
+
+	/* 按菜单项分发启动（act 的 openwith:* 分支调用） */
+	async launchOpenApp(appId, abs) {
+		if (appId === 'orca') return this.openWithOrca(abs);
+		if (appId.indexOf('custom:') === 0) {
+			const idx = parseInt(appId.slice('custom:'.length), 10);
+			const c = parseCustomOpeners(this.plugin.settings.customOpeners)[idx];
+			if (!c) {
+				new Notice('自定义打开命令配置已变化，请重新点开「打开」菜单。', 6000);
+				return;
+			}
+			const args = c.args.map((a) => a.replace(/\{path\}/g, abs));
+			try {
+				spawn(c.cmd, args, { detached: true, stdio: 'ignore' }).unref();
+			} catch (e) {
+				new Notice(`启动 ${c.name} 失败：${String((e && e.message) || e)}（若依赖 PATH，请填写可执行文件的绝对路径）`, 10000);
+			}
+			return;
+		}
+		const def = OPEN_APPS[appId];
+		if (!def || !def.macApp) {
+			new Notice(`未知的打开方式：${appId}`);
+			return;
+		}
+		if (process.platform !== 'darwin') {
+			new Notice(`${def.label} 打开方式当前仅支持 macOS；可在设置里用自定义命令替代。`, 8000);
+			return;
+		}
+		try {
+			// open -a 走 LaunchServices 找应用，不依赖 Obsidian 进程 PATH；参数数组不经 shell，中文/空格路径安全
+			spawn('open', ['-a', def.macApp, abs], { detached: true, stdio: 'ignore' }).unref();
+		} catch (e) {
+			new Notice(`启动 ${def.label} 失败：${String((e && e.message) || e)}`, 8000);
+		}
+	}
+
+	/* Orca 适配器：直接用 --worktree path:<绝对路径> 开新窗口（已注册即一步到位，
+	 * 真机实测 selector 有效；repo list 里的 id 是响应包装 id 之外另有仓库 id，
+	 * 但 path selector 无需 id，也就不依赖 repo add 的返回结构）。
+	 * 未注册（selector_not_found）时先确认再 repo add 后重开；各步失败均 Notice 透出。 */
+	async openWithOrca(abs) {
+		const cli = this.resolveOrcaCli();
+		if (!cli) {
+			new Notice('未找到 orca CLI：请确认 Orca 已安装，或在插件设置里填写 orca 可执行文件路径。', 8000);
+			return;
+		}
+		const runOrca = (args, timeoutMs) => runProcess(cli, args, timeoutMs);
+		const parseJson = (r) => {
+			try {
+				return JSON.parse(r.out);
+			} catch (e) {
+				return null;
+			}
+		};
+		const errMsg = (r, d) =>
+			((d && d.error && d.error.message) || r.err || r.out || '未知错误').slice(0, 300);
+
+		const first = await runOrca(['open', '--new-window', '--worktree', 'path:' + abs, '--json'], 30000);
+		const firstData = parseJson(first);
+		if (firstData && firstData.ok) {
+			new Notice(`已用 Orca 打开：${(firstData.result && firstData.result.label) || shortName(abs)}`, 5000);
+			return;
+		}
+		const notFound =
+			firstData &&
+			firstData.ok === false &&
+			firstData.error &&
+			(firstData.error.code === 'selector_not_found' || /not found/i.test(firstData.error.message || ''));
+		if (!notFound) {
+			new Notice(`Orca 打开失败：${errMsg(first, firstData)}`, 10000);
+			return;
+		}
+		const self = this;
+		new ConfirmModal(
+			this.app,
+			'在 Orca 中注册并打开',
+			`Orca 中尚未注册该目录：\n${abs}\n\n点击「注册并打开」将执行 orca repo add（--kind git）注册它，随后在新窗口打开。该目录会出现在 Orca 的项目列表里，不需要时可在 Orca 中移除。`,
+			async () => {
+				const add = await runOrca(['repo', 'add', '--path', abs, '--kind', 'git', '--json'], 20000);
+				const addData = parseJson(add);
+				if ((addData && addData.ok === false) || (!add.ok && !addData)) {
+					new Notice(`orca repo add 失败：${errMsg(add, addData)}`.trim(), 10000);
+					return;
+				}
+				const open = await runOrca(['open', '--new-window', '--worktree', 'path:' + abs, '--json'], 30000);
+				const openData = parseJson(open);
+				if (!openData || openData.ok === false) {
+					new Notice(`Orca 打开失败：${errMsg(open, openData)}`, 10000);
+					return;
+				}
+				new Notice(`已在 Orca 注册并打开：${shortName(abs)}`, 6000);
+			},
+			'注册并打开'
+		).open();
 	}
 
 	async actAll(rows, op) {
@@ -1211,13 +1472,17 @@ class SubmoduleManagerView extends ItemView {
 					'确认深度移除'
 				).open();
 				return; // 后续收尾由 Modal 回调自行完成
-			} else if (op === 'open') {
+			} else if (op === 'open' || op.indexOf('openwith:') === 0) {
 				if (!fs.existsSync(abs)) {
 					new Notice('目录不存在（未初始化），先初始化再打开。');
 					return;
 				}
-				const cmd = process.platform === 'darwin' ? 'open' : process.platform === 'win32' ? 'explorer' : 'xdg-open';
-				spawn(cmd, [abs], { detached: true, stdio: 'ignore' }).unref();
+				if (op === 'open') {
+					const cmd = process.platform === 'darwin' ? 'open' : process.platform === 'win32' ? 'explorer' : 'xdg-open';
+					spawn(cmd, [abs], { detached: true, stdio: 'ignore' }).unref();
+				} else {
+					await this.launchOpenApp(op.slice('openwith:'.length), abs);
+				}
 			}
 		} finally {
 			this.acting = null;
@@ -1236,7 +1501,10 @@ class SubmoduleManagerView extends ItemView {
 
 module.exports = class SubmoduleManagerPlugin extends Plugin {
 	async onload() {
-		this.settings = Object.assign({}, DEFAULT_SETTINGS, (await this.loadData()) || {});
+		const loaded = (await this.loadData()) || {};
+		this.settings = Object.assign({}, DEFAULT_SETTINGS, loaded);
+		// openWith 是嵌套对象：浅合并会被旧版本存档整块替换，这里逐一补默认值
+		this.settings.openWith = Object.assign({}, DEFAULT_SETTINGS.openWith, loaded.openWith || {});
 		this._repoRoot = null;
 
 		this.registerView(VIEW_TYPE, (leaf) => new SubmoduleManagerView(leaf, this));
@@ -1305,3 +1573,6 @@ module.exports = class SubmoduleManagerPlugin extends Plugin {
 		workspace.revealLeaf(leaf);
 	}
 };
+
+// 供测试脚本取用内部纯函数（不影响插件运行）
+module.exports.__internals = { parseCustomOpeners, OPEN_APPS, normalizeRepoUrl, parseStatus };
