@@ -39,8 +39,9 @@ const DEFAULT_SETTINGS = {
 	orcaCliPath: '',          // orca 可执行文件路径；留空按常见安装位置探测
 	customOpeners: '',        // 自定义打开命令，每行：显示名|可执行文件|参数1|参数2|…（{path} 占位）
 	release: {                // 发版（tag + Release + 附件上传）设置
-		giteaTokenEnc: '',    // Gitea 访问令牌（safeStorage 加密后的 base64；空=未保存）
+		giteaTokenEnc: '',    // Gitea 访问令牌（safeStorage 加密后的 base64；空=未走此通道）
 		githubTokenEnc: '',   // GitHub 访问令牌（同上；优先使用本机 gh CLI 登录态）
+		tokenStore: {},       // 令牌实际存放通道：kind -> 'keychain' | 'safeStorage' | ''（设置页状态展示用）
 		versionPref: 'semver', // 版本建议偏好：semver | date（实际建议仍以仓库历史写法为准）
 		notesTemplate: '',    // 新建发版的说明模板（初始内容）
 		excludeGlobs: '~$*, *.pre.md', // 默认排除的附件（逗号分隔通配，匹配文件名或相对路径）
@@ -428,7 +429,7 @@ class SMSettingTab extends PluginSettingTab {
 				new Notice('还没有记录 Gitea 站点地址：请先在任意子仓库的「发版」对话框里连接一次 Gitea。', 8000);
 				return;
 			}
-			const token = this.plugin.resolveGiteaToken();
+			const token = await this.plugin.resolveGiteaToken();
 			if (!token) {
 				new Notice('请先在上方粘贴 Gitea 访问令牌。');
 				return;
@@ -457,12 +458,12 @@ class SMSettingTab extends PluginSettingTab {
 			const r = await a.whoAmI().catch((e) => ({ ok: false, err: String(e && e.message) }));
 			new Notice(r.ok ? `连接成功：${r.login}（GitHub）` : '连接失败：' + r.err, r.ok ? 5000 : 9000);
 		};
-		const tokenField = (key, kind, name, baseDesc, testFn) => {
+		const tokenField = (kind, name, baseDesc, testFn) => {
 			const stateText = () => {
-				if (!canEncryptSecret()) return baseDesc + '\n当前状态：本机不支持加密存储，令牌只能在本次会话内使用（重启后需重新输入）。';
-				return this.plugin.settings.release[key]
-					? baseDesc + '\n当前状态：已加密保存 ✓（按平台存一份，所有子仓库发版共用；输入新令牌回车即替换）'
-					: baseDesc + '\n当前状态：未保存。粘贴令牌回车即用系统密钥加密保存。';
+				const where = (this.plugin.settings.release.tokenStore || {})[kind];
+				if (where === 'keychain') return baseDesc + '\n当前状态：已存入 macOS 钥匙串 ✓（系统加密；输入新令牌回车即替换）';
+				if (where === 'safeStorage') return baseDesc + '\n当前状态：已加密保存 ✓（safeStorage；输入新令牌回车即替换）';
+				return baseDesc + '\n当前状态：未保存。粘贴令牌回车即加密保存（macOS 存入钥匙串）。';
 			};
 			const setting = new Setting(containerEl)
 				.setName(name)
@@ -473,40 +474,28 @@ class SMSettingTab extends PluginSettingTab {
 					t.onChange(async (v) => {
 						const val = v.trim();
 						if (!val) return;
-						const enc = encryptSecret(val);
-						if (enc) {
-							this.plugin.settings.release[key] = enc;
-							await this.plugin.saveSettings();
-							t.setValue('');
-							setting.setDesc(stateText());
-							new Notice('令牌已加密保存（系统密钥）：按平台存一份，该平台所有子仓库发版共用。');
-						} else {
-							setting.setDesc(stateText());
-							new Notice('本机不支持加密存储：令牌只保留在本次会话，重启 Obsidian 后需重新输入。');
-						}
-						this.plugin.setSessionToken(kind, val);
+						const res = await this.plugin.storeToken(kind, val);
+						setting.setDesc(stateText());
+						t.setValue('');
+						new Notice(res.note, 8000);
 					});
 				})
 				.addButton((b) => b.setButtonText('测试连接').onClick(() => testFn()))
 				.addExtraButton((b) =>
 					b.setIcon('eraser').setTooltip('清除已保存的令牌').onClick(async () => {
-						this.plugin.settings.release[key] = '';
-						await this.plugin.saveSettings();
-						this.plugin.setSessionToken(kind, '');
+						await this.plugin.clearToken(kind);
 						setting.setDesc(stateText());
 						new Notice('已清除保存的令牌。');
 					})
 				);
 		};
 		tokenField(
-			'giteaTokenEnc',
 			'gitea',
 			'Gitea 访问令牌',
-			'用于建 Release、上传附件和读取实例附件限制（推 tag 仍走 git 自己的凭据）。一个令牌按平台存一份，该 Gitea 站点上所有子仓库发版共用，无需按仓库配置；需要账号对仓库的读写权限。保存时用系统密钥（safeStorage）加密，绝不明文落盘。',
+			'用于建 Release、上传附件和读取实例附件限制（推 tag 仍走 git 自己的凭据）。一个令牌按平台存一份，该 Gitea 站点上所有子仓库发版共用，无需按仓库配置；需要账号对仓库的读写权限。保存时用系统密钥链加密（macOS 存入钥匙串），绝不明文落盘。',
 			testGitea
 		);
 		tokenField(
-			'githubTokenEnc',
 			'github',
 			'GitHub 访问令牌',
 			'优先使用本机已登录的 gh CLI（gh auth login），无需在此保存；没有 gh 时才用这里的令牌。',
@@ -1615,6 +1604,28 @@ function decryptSecret(enc) {
 	}
 }
 
+/* safeStorage 在 Electron 里是主进程专用模块，Obsidian 插件（渲染进程）取不到——
+ * 真机确认不可用。macOS 改走 /usr/bin/security 命令行直接读写同一个系统钥匙串，
+ * 加密等级相同；其他平台退回「仅会话」。条目 ACL 只信任 security 工具本身。 */
+const KEYCHAIN_SERVICE = 'obsidian-submodule-manager';
+
+async function keychainSet(account, secret) {
+	if (process.platform !== 'darwin') return false;
+	const r = await runProcess('/usr/bin/security',
+		['add-generic-password', '-U', '-s', KEYCHAIN_SERVICE, '-a', account, '-w', secret, '-T', '/usr/bin/security'], 10000);
+	return r.ok;
+}
+async function keychainGet(account) {
+	if (process.platform !== 'darwin') return '';
+	const r = await runProcess('/usr/bin/security',
+		['find-generic-password', '-s', KEYCHAIN_SERVICE, '-a', account, '-w'], 10000);
+	return r.ok ? r.out.trim() : '';
+}
+async function keychainDelete(account) {
+	if (process.platform !== 'darwin') return;
+	await runProcess('/usr/bin/security', ['delete-generic-password', '-s', KEYCHAIN_SERVICE, '-a', account], 10000);
+}
+
 /* 把敏感串从任意错误文本里抹掉（适配层所有对外消息都要过一遍） */
 function redactSecrets(s, secrets) {
 	let out = String(s || '');
@@ -2315,7 +2326,7 @@ class ReleaseModal extends Modal {
 			return;
 		}
 		const kind = this.target.kind;
-		const token = kind === 'github' ? await this.plugin.resolveGithubToken() : this.plugin.resolveGiteaToken();
+		const token = await (kind === 'github' ? this.plugin.resolveGithubToken() : this.plugin.resolveGiteaToken());
 		this.adapter = makeAdapter(this.target, token);
 		if (!token) {
 			this.connState = 'noToken';
@@ -2686,9 +2697,14 @@ class ReleaseModal extends Modal {
 			const input = area.createEl('input', { type: 'password', attr: { placeholder: '粘贴访问令牌', autocomplete: 'off' } });
 			const remember = area.createEl('label', { cls: 'sm-rel-remember' });
 			const cb = remember.createEl('input', { type: 'checkbox' });
-			if (canEncryptSecret()) cb.checked = true; // 默认记住：令牌按平台存一份，所有子仓库发版共用
+			const canPersist = canEncryptSecret() || process.platform === 'darwin'; // safeStorage 或 macOS 钥匙串
+			if (canPersist) cb.checked = true; // 默认记住：令牌按平台存一份，所有子仓库发版共用
 			remember.createSpan({
-				text: canEncryptSecret() ? '记住（系统密钥加密，所有子仓库共用）' : '记住（本机不支持加密，将只保存在本次会话）',
+				text: canEncryptSecret()
+					? '记住（系统密钥加密，所有子仓库共用）'
+					: process.platform === 'darwin'
+						? '记住（存入 macOS 钥匙串，所有子仓库共用）'
+						: '记住（本机不支持加密，将只保存在本次会话）',
 				attr: { title: '令牌按平台保存一份：Gitea 一个、GitHub 一个，该平台上所有子仓库发版共用，无需按仓库配置' },
 			});
 			area.createEl('button', { text: '保存并测试', cls: 'mod-cta' }).onclick = async () => {
@@ -2698,19 +2714,14 @@ class ReleaseModal extends Modal {
 					return;
 				}
 				const kind = this.target.kind;
-				let stored = false;
-				if (cb.checked && canEncryptSecret()) {
-					const enc = encryptSecret(v);
-					if (enc) {
-						if (kind === 'github') this.r.githubTokenEnc = enc;
-						else this.r.giteaTokenEnc = enc;
-						this.plugin.saveSettings();
-						stored = true;
-					}
+				if (cb.checked) {
+					const res = await this.plugin.storeToken(kind, v);
+					new Notice(res.note, 8000);
+				} else {
+					this.plugin.setSessionToken(kind, v);
+					new Notice('令牌只在本次会话有效。');
 				}
-				this.plugin.setSessionToken(kind, v);
 				this.adapter = makeAdapter(this.target, v);
-				new Notice(stored ? '令牌已加密保存。' : canEncryptSecret() ? '令牌只在本次会话有效。' : '本机不支持加密存储，令牌只在本次会话有效。');
 				await this.testConnection();
 			};
 		}
@@ -3502,7 +3513,7 @@ class ReleaseManageModal extends Modal {
 		this.state = st;
 		this.target = parseReleaseTarget(st.remoteUrl, this.plugin.settings.release.giteaSites);
 		if (!this.target) throw new Error('未配置远端或仅本机来源，无法管理 Release。');
-		const token = this.target.kind === 'github' ? await this.plugin.resolveGithubToken() : this.plugin.resolveGiteaToken();
+		const token = await (this.target.kind === 'github' ? this.plugin.resolveGithubToken() : this.plugin.resolveGiteaToken());
 		if (!token) throw new Error(`未配置${this.target.kind === 'github' ? ' GitHub' : ' Gitea'} 访问令牌，请在插件设置里配置。`);
 		return makeAdapter(this.target, token);
 	}
@@ -4663,6 +4674,7 @@ module.exports = class SubmoduleManagerPlugin extends Plugin {
 		this.settings.release = Object.assign({}, DEFAULT_SETTINGS.release, loaded.release || {});
 		this.settings.release.giteaSites = Object.assign({}, loaded.release && loaded.release.giteaSites);
 		this.settings.release.history = Object.assign({}, loaded.release && loaded.release.history);
+		this.settings.release.tokenStore = Object.assign({}, loaded.release && loaded.release.tokenStore);
 		this._sessionTokens = {}; // 令牌的会话内缓存（内存，不落盘）
 		this._ghToken = null;
 		this._repoRoot = null;
@@ -4720,8 +4732,48 @@ module.exports = class SubmoduleManagerPlugin extends Plugin {
 		return this._sessionTokens[kind] || '';
 	}
 
-	resolveGiteaToken() {
-		return this.setSessionToken('gitea') || decryptSecret(this.settings.release.giteaTokenEnc) || '';
+	/* 写入令牌：safeStorage（若可用）→ macOS 钥匙串 → 仅会话，逐级退回并记录通道 */
+	async storeToken(kind, value) {
+		const encKey = kind === 'github' ? 'githubTokenEnc' : 'giteaTokenEnc';
+		let where = '';
+		if (canEncryptSecret()) {
+			const enc = encryptSecret(value);
+			if (enc) {
+				this.settings.release[encKey] = enc;
+				where = 'safeStorage';
+			}
+		}
+		if (!where && (await keychainSet(kind, value))) where = 'keychain';
+		this.settings.release.tokenStore[kind] = where;
+		await this.saveSettings();
+		this.setSessionToken(kind, value);
+		if (where === 'safeStorage')
+			return { stored: true, note: '令牌已用系统密钥（safeStorage）加密保存：按平台存一份，该平台所有子仓库发版共用。' };
+		if (where === 'keychain')
+			return { stored: true, note: '令牌已存入 macOS 钥匙串（系统加密）：按平台存一份，该平台所有子仓库发版共用。首次读取若系统弹窗询问钥匙串访问，请点「允许」。' };
+		return { stored: false, note: '本机暂无可用加密通道：令牌只保留在本次会话，重启 Obsidian 后需重新输入。' };
+	}
+
+	async clearToken(kind) {
+		const encKey = kind === 'github' ? 'githubTokenEnc' : 'giteaTokenEnc';
+		this.settings.release[encKey] = '';
+		this.settings.release.tokenStore[kind] = '';
+		await this.saveSettings();
+		this.setSessionToken(kind, '');
+		await keychainDelete(kind);
+	}
+
+	async resolveGiteaToken() {
+		const s = this.setSessionToken('gitea');
+		if (s) return s;
+		const enc = decryptSecret(this.settings.release.giteaTokenEnc);
+		if (enc) return enc;
+		const kc = await keychainGet('gitea');
+		if (kc) {
+			this.setSessionToken('gitea', kc);
+			return kc;
+		}
+		return '';
 	}
 
 	async resolveGithubToken() {
@@ -4732,7 +4784,14 @@ module.exports = class SubmoduleManagerPlugin extends Plugin {
 			this.setSessionToken('github', this._ghToken);
 			return this._ghToken;
 		}
-		return decryptSecret(this.settings.release.githubTokenEnc) || '';
+		const enc = decryptSecret(this.settings.release.githubTokenEnc);
+		if (enc) return enc;
+		const kc = await keychainGet('github');
+		if (kc) {
+			this.setSessionToken('github', kc);
+			return kc;
+		}
+		return '';
 	}
 
 	async detectRepoRoot() {
