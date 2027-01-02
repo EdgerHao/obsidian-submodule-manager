@@ -239,7 +239,7 @@ flowchart TB
 
 | 版本 | 内容 |
 | --- | --- |
-| [v1.7.0](https://github.com/EdgerHao/obsidian-submodule-manager/releases/tag/v1.7.0) | 「发版」：面板内打 tag、写说明、勾选交付物上传 Release（Gitea / GitHub，预发布与草稿、中断续传、附件补传与删除） |
+| [v1.7.1](https://github.com/EdgerHao/obsidian-submodule-manager/releases/tag/v1.7.1) | 「发版」：面板内打 tag、写说明、勾选交付物上传 Release（Gitea / GitHub，预发布与草稿、中断续传、附件补传与删除） |
 | [v1.5.0](https://github.com/EdgerHao/obsidian-submodule-manager/releases/tag/v1.5.0) | 「打开」支持外部软件：VS Code / Cursor / Orca（CLI 适配）/ Warp / 自定义命令 |
 | [v1.4.0](https://github.com/EdgerHao/obsidian-submodule-manager/releases/tag/v1.4.0) | 汇总行点击筛选；子仓库名称点击打开远端网页 |
 | [v1.3.0](https://github.com/EdgerHao/obsidian-submodule-manager/releases/tag/v1.3.0) | detached HEAD 态「切回分支」恢复按钮 |
