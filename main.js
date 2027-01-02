@@ -45,7 +45,8 @@ const DEFAULT_SETTINGS = {
 		versionPref: 'semver', // 版本建议偏好：semver | date（实际建议仍以仓库历史写法为准）
 		notesTemplate: '',    // 新建发版的说明模板（初始内容）
 		excludeGlobs: '~$*, *.pre.md', // 默认排除的附件（逗号分隔通配，匹配文件名或相对路径）
-		giteaSites: {},       // host(含端口) -> Gitea 站点根（SSH 远端时由对话框学习记录）
+		defaultGiteaSite: '', // Gitea 站点根默认值（如 https://git.example.org:3000）：设置页测试连接与 SSH 远端子仓库的兜底
+		giteaSites: {},       // host(含端口) -> Gitea 站点根（对话框里显式修正时记录，优先级最高）
 		history: {},          // 子仓库路径 -> { lastTag, lastFiles, lastBody, latest, draft }
 	},
 };
@@ -425,8 +426,11 @@ class SMSettingTab extends PluginSettingTab {
 		const testGitea = async () => {
 			const sites = this.plugin.settings.release.giteaSites || {};
 			const host = Object.keys(sites)[0];
-			if (!host) {
-				new Notice('还没有记录 Gitea 站点地址：请先在任意子仓库的「发版」对话框里连接一次 Gitea。', 8000);
+			const siteRoot = String((host && sites[host]) || this.plugin.settings.release.defaultGiteaSite || '')
+				.trim()
+				.replace(/\/+$/, '');
+			if (!siteRoot) {
+				new Notice('还没有 Gitea 站点地址：请在下方「Gitea 站点根（默认）」填一次（含端口，有子路径带上）。', 8000);
 				return;
 			}
 			const token = await this.plugin.resolveGiteaToken();
@@ -434,14 +438,13 @@ class SMSettingTab extends PluginSettingTab {
 				new Notice('请先在上方粘贴 Gitea 访问令牌。');
 				return;
 			}
-			const siteRoot = sites[host].replace(/\/+$/, '');
 			const a = new GiteaAdapter(
-				{ kind: 'gitea', apiBase: siteRoot + '/api/v1', webBase: siteRoot, owner: 'test', repo: 'test', host },
+				{ kind: 'gitea', apiBase: siteRoot + '/api/v1', webBase: siteRoot, owner: 'test', repo: 'test', host: host || 'default' },
 				token
 			);
 			const r = await a.whoAmI().catch((e) => ({ ok: false, err: String(e && e.message) }));
 			new Notice(
-				r.ok ? `连接成功：${r.login}${r.version ? ' · Gitea ' + r.version : ''}` : '连接失败：' + r.err,
+				r.ok ? `连接成功：${r.login}${r.version ? ' · Gitea ' + r.version : ''}（${siteRoot}）` : '连接失败：' + r.err,
 				r.ok ? 5000 : 9000
 			);
 		};
@@ -501,6 +504,21 @@ class SMSettingTab extends PluginSettingTab {
 			'优先使用本机已登录的 gh CLI（gh auth login），无需在此保存；没有 gh 时才用这里的令牌。',
 			testGithub
 		);
+
+		new Setting(containerEl)
+			.setName('Gitea 站点根（默认）')
+			.setDesc(
+				'Gitea 的网页/API 地址，含端口与子路径，如 https://git.example.org:3000 或 http://100.111.110.31:3000/git。' +
+					'用于设置页「测试连接」和 SSH 远端子仓库的发版兜底。优先级：发版对话框里按站点修正的值 > 子仓库远端地址自动推导 > 这里。'
+			)
+			.addText((t) =>
+				t.setPlaceholder('https://git.example.org:3000')
+					.setValue(this.plugin.settings.release.defaultGiteaSite || '')
+					.onChange(async (v) => {
+						this.plugin.settings.release.defaultGiteaSite = v.trim();
+						await this.plugin.saveSettings();
+					})
+			);
 
 		new Setting(containerEl)
 			.setName('版本建议偏好')
@@ -1759,8 +1777,10 @@ function streamUploadTo(opts) {
 
 /* 从 git 远端地址推导平台与 API 位置。
  * GitHub 固定 api.github.com；其余按 Gitea 处理：取 owner/repo 之前的路径作为站点根，
- * API = 站点根 + /api/v1。SSH 远端无法得知网页端口，用 siteOverrides（host -> 站点根，对话框里学习）。 */
-function parseReleaseTarget(rawUrl, siteOverrides = {}) {
+ * API = 站点根 + /api/v1。站点根优先级：按 host 的显式修正（siteOverrides，对话框学习）
+ * > http(s) 远端自动推导 > 设置里的默认站点根（defaultSite，SSH 远端或无记录时兜底）。
+ * SSH 远端推导出的 ssh:// 形态不是可访问的网页/API 地址，视为推导失败直接走默认值。 */
+function parseReleaseTarget(rawUrl, siteOverrides = {}, defaultSite = '') {
 	if (!rawUrl || isLocalSource(rawUrl)) return null;
 	let url;
 	try {
@@ -1779,7 +1799,10 @@ function parseReleaseTarget(rawUrl, siteOverrides = {}) {
 	}
 	const origin = url.protocol + '//' + url.host;
 	const override = siteOverrides[url.host] || siteOverrides[url.hostname] || '';
-	const siteRoot = String(override).replace(/\/+$/, '') || (parts.length > 2 ? origin + '/' + parts.slice(0, -2).join('/') : origin);
+	const isHttp = url.protocol === 'http:' || url.protocol === 'https:';
+	const derivedFromRemote = isHttp ? (parts.length > 2 ? origin + '/' + parts.slice(0, -2).join('/') : origin) : '';
+	const fallback = String(defaultSite || '').replace(/\/+$/, '');
+	const siteRoot = String(override).replace(/\/+$/, '') || derivedFromRemote || fallback;
 	return {
 		kind: 'gitea',
 		apiBase: siteRoot + '/api/v1',
@@ -2297,7 +2320,7 @@ class ReleaseModal extends Modal {
 				this.fatal('该子仓库处于分离头指针（detached HEAD），发版产生的 tag 不属于任何分支。请先切回分支再发版。');
 				return;
 			}
-			this.target = this.state.remoteUrl ? parseReleaseTarget(this.state.remoteUrl, this.r.giteaSites) : null;
+			this.target = this.state.remoteUrl ? parseReleaseTarget(this.state.remoteUrl, this.r.giteaSites, this.r.defaultGiteaSite) : null;
 			if (!this.state.remoteUrl || isLocalSource(this.state.remoteUrl)) this.target = null;
 			this.renderShell();
 			this.renderChecks();
@@ -2680,7 +2703,7 @@ class ReleaseModal extends Modal {
 					}
 					this.r.giteaSites[this.target.host] = v;
 					this.plugin.saveSettings();
-					this.target = parseReleaseTarget(this.state.remoteUrl, this.r.giteaSites);
+					this.target = parseReleaseTarget(this.state.remoteUrl, this.r.giteaSites, this.r.defaultGiteaSite);
 					this.adapter = makeAdapter(this.target, this.adapter ? this.adapter.token : this.plugin.resolveGiteaToken());
 					await this.testConnection();
 				};
@@ -3511,7 +3534,7 @@ class ReleaseManageModal extends Modal {
 		const rg = new ReleaseGit(git);
 		const st = await rg.state();
 		this.state = st;
-		this.target = parseReleaseTarget(st.remoteUrl, this.plugin.settings.release.giteaSites);
+		this.target = parseReleaseTarget(st.remoteUrl, this.plugin.settings.release.giteaSites, this.plugin.settings.release.defaultGiteaSite);
 		if (!this.target) throw new Error('未配置远端或仅本机来源，无法管理 Release。');
 		const token = await (this.target.kind === 'github' ? this.plugin.resolveGithubToken() : this.plugin.resolveGiteaToken());
 		if (!token) throw new Error(`未配置${this.target.kind === 'github' ? ' GitHub' : ' Gitea'} 访问令牌，请在插件设置里配置。`);
