@@ -197,6 +197,17 @@ test('parseReleaseTarget：GitHub / Gitea（含子路径与端口）/ SSH 覆盖
 	assert.equal(ssh.apiBase, 'https://git.example.org:3000/git/api/v1');
 	assert.equal(ssh.derived, false);
 
+	// 站点根优先级：显式修正 > 远端自动推导 > 设置默认值
+	const byDefault = parseReleaseTarget('ssh://git@git.example.org:2222/team/course.git', {}, 'http://100.111.110.31:3000');
+	assert.equal(byDefault.siteRoot, 'http://100.111.110.31:3000');
+	assert.equal(byDefault.apiBase, 'http://100.111.110.31:3000/api/v1');
+	const derivedWins = parseReleaseTarget('https://git.example.org:3000/git/team/course.git', {}, 'http://other.example.org');
+	assert.equal(derivedWins.siteRoot, 'https://git.example.org:3000/git'); // http(s) 推导优先于默认
+	const overrideWins = parseReleaseTarget('https://git.example.org:3000/git/team/course.git', { 'git.example.org:3000': 'https://fixed.example.org' }, 'http://other.example.org');
+	assert.equal(overrideWins.siteRoot, 'https://fixed.example.org'); // 显式修正最高
+	const sshNoFallback = parseReleaseTarget('ssh://git@git.example.org:2222/team/course.git', {});
+	assert.equal(sshNoFallback.siteRoot, ''); // 无默认值时不产出 ssh:// 形态的伪站点根
+
 	assert.equal(parseReleaseTarget('', {}), null);
 	assert.equal(parseReleaseTarget('/local/path', {}), null);
 	assert.equal(parseReleaseTarget('./.git/sm-sources/sm-abc.git', {}), null);

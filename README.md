@@ -215,6 +215,7 @@ flowchart TB
 | orca 可执行文件路径 | 空（自动探测） | 留空按 `/usr/local/bin/orca`、`/opt/homebrew/bin/orca` 顺序探测 |
 | 自定义打开命令 | 空 | 每行 `显示名\|可执行文件\|参数…`，`{path}` 占位；参数数组直接 spawn 不经 shell，中文 / 空格路径安全 |
 | Gitea 访问令牌 | 空 | 建 Release / 传附件用（推 tag 仍走 git 凭据）；macOS 存入系统钥匙串加密，带「测试连接」与状态显示 |
+| Gitea 站点根（默认） | 空 | 设置页「测试连接」与 SSH 远端子仓库发版的兜底地址（含端口与子路径）；优先级：对话框修正 > 远端推导 > 默认值 |
 | GitHub 访问令牌 | 空 | 优先用本机已登录的 `gh` CLI；没有 gh 时才需要令牌，同样加密保存 |
 | 版本建议偏好 | 语义版本 | 同仓库两种写法都存在时优先展示哪种；实际建议以仓库历史写法为准 |
 | 发版说明模板 | 空 | 新建发版时说明框的初始内容（Markdown） |
@@ -239,7 +240,7 @@ flowchart TB
 
 | 版本 | 内容 |
 | --- | --- |
-| [v1.7.3](https://github.com/EdgerHao/obsidian-submodule-manager/releases/tag/v1.7.3) | 「发版」：面板内打 tag、写说明、勾选交付物上传 Release（Gitea / GitHub，预发布与草稿、中断续传、附件补传与删除） |
+| [v1.7.4](https://github.com/EdgerHao/obsidian-submodule-manager/releases/tag/v1.7.4) | 「发版」：面板内打 tag、写说明、勾选交付物上传 Release（Gitea / GitHub，预发布与草稿、中断续传、附件补传与删除） |
 | [v1.5.0](https://github.com/EdgerHao/obsidian-submodule-manager/releases/tag/v1.5.0) | 「打开」支持外部软件：VS Code / Cursor / Orca（CLI 适配）/ Warp / 自定义命令 |
 | [v1.4.0](https://github.com/EdgerHao/obsidian-submodule-manager/releases/tag/v1.4.0) | 汇总行点击筛选；子仓库名称点击打开远端网页 |
 | [v1.3.0](https://github.com/EdgerHao/obsidian-submodule-manager/releases/tag/v1.3.0) | detached HEAD 态「切回分支」恢复按钮 |
