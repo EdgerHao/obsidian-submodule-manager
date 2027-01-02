@@ -12,8 +12,12 @@
  *   - 本插件完成子仓库操作后，若 obsidian-git 在运行则尝试触发其刷新（guarded 调用）。
  */
 
-const { Plugin, ItemView, Notice, PluginSettingTab, Setting, Modal, Menu } = require('obsidian');
+const { Plugin, ItemView, Notice, PluginSettingTab, Setting, Modal, Menu, MarkdownRenderer } = require('obsidian');
 const { execFile, spawn } = require('child_process');
+const httpMod = require('http');
+const httpsMod = require('https');
+const { PassThrough } = require('stream');
+const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 
@@ -34,6 +38,15 @@ const DEFAULT_SETTINGS = {
 	},
 	orcaCliPath: '',          // orca 可执行文件路径；留空按常见安装位置探测
 	customOpeners: '',        // 自定义打开命令，每行：显示名|可执行文件|参数1|参数2|…（{path} 占位）
+	release: {                // 发版（tag + Release + 附件上传）设置
+		giteaTokenEnc: '',    // Gitea 访问令牌（safeStorage 加密后的 base64；空=未保存）
+		githubTokenEnc: '',   // GitHub 访问令牌（同上；优先使用本机 gh CLI 登录态）
+		versionPref: 'semver', // 版本建议偏好：semver | date（实际建议仍以仓库历史写法为准）
+		notesTemplate: '',    // 新建发版的说明模板（初始内容）
+		excludeGlobs: '~$*, *.pre.md', // 默认排除的附件（逗号分隔通配，匹配文件名或相对路径）
+		giteaSites: {},       // host(含端口) -> Gitea 站点根（SSH 远端时由对话框学习记录）
+		history: {},          // 子仓库路径 -> { lastTag, lastFiles, lastBody, latest, draft }
+	},
 };
 
 /* 「打开」按钮支持的外部应用定义。
@@ -404,6 +417,127 @@ class SMSettingTab extends PluginSettingTab {
 				t.inputEl.rows = 4;
 				t.inputEl.style.width = '100%';
 			});
+
+		/* ---- 发版（tag + Release + 附件上传）---- */
+		containerEl.createEl('h4', { text: '发版（Release）' });
+
+		const testGitea = async () => {
+			const sites = this.plugin.settings.release.giteaSites || {};
+			const host = Object.keys(sites)[0];
+			if (!host) {
+				new Notice('还没有记录 Gitea 站点地址：请先在任意子仓库的「发版」对话框里连接一次 Gitea。', 8000);
+				return;
+			}
+			const token = this.plugin.resolveGiteaToken();
+			if (!token) {
+				new Notice('请先在上方粘贴 Gitea 访问令牌。');
+				return;
+			}
+			const siteRoot = sites[host].replace(/\/+$/, '');
+			const a = new GiteaAdapter(
+				{ kind: 'gitea', apiBase: siteRoot + '/api/v1', webBase: siteRoot, owner: 'test', repo: 'test', host },
+				token
+			);
+			const r = await a.whoAmI().catch((e) => ({ ok: false, err: String(e && e.message) }));
+			new Notice(
+				r.ok ? `连接成功：${r.login}${r.version ? ' · Gitea ' + r.version : ''}` : '连接失败：' + r.err,
+				r.ok ? 5000 : 9000
+			);
+		};
+		const testGithub = async () => {
+			const token = await this.plugin.resolveGithubToken();
+			if (!token) {
+				new Notice('未配置 GitHub 令牌，也没有检测到本机 gh CLI 登录。可安装并登录 gh（gh auth login），或在上方保存令牌。', 9000);
+				return;
+			}
+			const a = new GithubAdapter(
+				{ kind: 'github', apiBase: 'https://api.github.com', webBase: 'https://github.com', owner: 'test', repo: 'test' },
+				token
+			);
+			const r = await a.whoAmI().catch((e) => ({ ok: false, err: String(e && e.message) }));
+			new Notice(r.ok ? `连接成功：${r.login}（GitHub）` : '连接失败：' + r.err, r.ok ? 5000 : 9000);
+		};
+		const tokenField = (key, name, desc, testFn) => {
+			new Setting(containerEl)
+				.setName(name)
+				.setDesc(desc)
+				.addText((t) => {
+					t.inputEl.type = 'password';
+					t.setPlaceholder(canEncryptSecret() ? '粘贴令牌，回车即加密保存' : '本机不支持加密，令牌只在会话内有效');
+					t.onChange(async (v) => {
+						const val = v.trim();
+						if (!val) return;
+						const enc = encryptSecret(val);
+						if (enc) {
+							this.plugin.settings.release[key] = enc;
+							await this.plugin.saveSettings();
+							t.setValue('');
+							new Notice('令牌已加密保存（系统密钥）。');
+						} else {
+							new Notice('本机不支持加密存储：令牌只保留在本次会话，重启 Obsidian 后需重新输入。');
+						}
+						this.plugin.setSessionToken(key === 'githubTokenEnc' ? 'github' : 'gitea', val);
+					});
+				})
+				.addButton((b) => b.setButtonText('测试连接').onClick(() => testFn()))
+				.addExtraButton((b) =>
+					b.setIcon('eraser').setTooltip('清除已保存的令牌').onClick(async () => {
+						this.plugin.settings.release[key] = '';
+						await this.plugin.saveSettings();
+						this.plugin.setSessionToken(key === 'githubTokenEnc' ? 'github' : 'gitea', '');
+						new Notice('已清除保存的令牌。');
+					})
+				);
+		};
+		tokenField(
+			'giteaTokenEnc',
+			'Gitea 访问令牌',
+			'用于建 Release、上传附件和读取实例附件限制（推 tag 仍走 git 自己的凭据）。令牌需要该仓库的读写权限；保存时用系统密钥（safeStorage）加密，绝不明文落盘。',
+			testGitea
+		);
+		tokenField(
+			'githubTokenEnc',
+			'GitHub 访问令牌',
+			'优先使用本机已登录的 gh CLI（gh auth login），无需在此保存；没有 gh 时才用这里的令牌。',
+			testGithub
+		);
+
+		new Setting(containerEl)
+			.setName('版本建议偏好')
+			.setDesc('实际建议以仓库已有的 tag 写法为准；这里决定同仓库两种写法都存在时优先展示哪种。')
+			.addDropdown((d) => {
+				d.addOption('semver', '语义版本（vX.Y.Z）');
+				d.addOption('date', '日期型（前缀-YYYYMMDD-HHMM）');
+				d.setValue(this.plugin.settings.release.versionPref || 'semver');
+				d.onChange(async (v) => {
+					this.plugin.settings.release.versionPref = v;
+					await this.plugin.saveSettings();
+				});
+			});
+
+		new Setting(containerEl)
+			.setName('发版说明模板')
+			.setDesc('新建发版时说明框的初始内容（Markdown）。支持后可在对话框里点「载入上一版说明」覆盖。')
+			.addTextArea((t) => {
+				t.setPlaceholder('### 本版改动\n- \n\n### 交付物\n- ');
+				t.setValue(this.plugin.settings.release.notesTemplate || '');
+				t.onChange(async (v) => {
+					this.plugin.settings.release.notesTemplate = v;
+					await this.plugin.saveSettings();
+				});
+				t.inputEl.rows = 4;
+				t.inputEl.style.width = '100%';
+			});
+
+		new Setting(containerEl)
+			.setName('默认排除的附件')
+			.setDesc('逗号分隔的通配规则（支持 * ?，匹配文件名或相对路径）。默认排除 Word 临时文件和导出中间文件。')
+			.addText((t) =>
+				t.setValue(this.plugin.settings.release.excludeGlobs || '').onChange(async (v) => {
+					this.plugin.settings.release.excludeGlobs = v.trim();
+					await this.plugin.saveSettings();
+				})
+			);
 	}
 }
 
@@ -1391,6 +1525,2095 @@ class SetupModal extends Modal {
 }
 
 
+/* ---------------- 发版：通用工具 ---------------- */
+
+/* 附件大小显示（列表用）；结果块用 resultSize（与 thesis-release 回报一致，23.9M） */
+function humanSize(bytes) {
+	const n = Number(bytes) || 0;
+	if (n < 1024) return n + ' B';
+	if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' KB';
+	if (n < 1024 * 1024 * 1024) return (n / (1024 * 1024)).toFixed(1) + ' MB';
+	return (n / (1024 * 1024 * 1024)).toFixed(2) + ' GB';
+}
+function resultSize(bytes) {
+	const mb = (Number(bytes) || 0) / (1024 * 1024);
+	return (mb >= 100 ? Math.round(mb) : mb.toFixed(1)) + 'M';
+}
+
+/* 极简通配匹配（只支持 * ?），匹配文件名或以 / 分隔的相对路径，大小写不敏感 */
+function globToRegExp(glob) {
+	let re = '';
+	for (const ch of String(glob)) {
+		if (ch === '*') re += '[^/]*';
+		else if (ch === '?') re += '[^/]';
+		else re += ch.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+	}
+	return new RegExp('(^|/)' + re + '$', 'i');
+}
+function isExcludedRel(rel, regexes) {
+	return regexes.some((re) => re.test(rel));
+}
+function parseGlobs(text) {
+	return String(text || '')
+		.split(/[,;\n]/)
+		.map((s) => s.trim())
+		.filter(Boolean)
+		.map(globToRegExp);
+}
+
+function sha256File(file) {
+	return new Promise((resolve, reject) => {
+		const h = crypto.createHash('sha256');
+		const s = fs.createReadStream(file);
+		s.on('data', (c) => h.update(c));
+		s.on('error', reject);
+		s.on('end', () => resolve(h.digest('hex')));
+	});
+}
+
+/* 令牌加密落盘：Electron safeStorage（系统密钥链）。
+ * 不可用或失败时返回 ''，调用方退回「仅本次会话」；绝不明文写进设置。 */
+function safeStorageApi() {
+	try {
+		const electron = require('electron');
+		if (electron && electron.safeStorage && typeof electron.safeStorage.isEncryptionAvailable === 'function')
+			return electron.safeStorage;
+	} catch (e) { /* 测试环境 / 非桌面端 */ }
+	return null;
+}
+function canEncryptSecret() {
+	const ss = safeStorageApi();
+	return !!(ss && ss.isEncryptionAvailable());
+}
+function encryptSecret(plain) {
+	if (!plain || !canEncryptSecret()) return '';
+	try {
+		return safeStorageApi().encryptString(String(plain)).toString('base64');
+	} catch (e) {
+		return '';
+	}
+}
+function decryptSecret(enc) {
+	if (!enc) return '';
+	const ss = safeStorageApi();
+	if (!ss) return '';
+	try {
+		return ss.decryptString(Buffer.from(String(enc), 'base64'));
+	} catch (e) {
+		return '';
+	}
+}
+
+/* 把敏感串从任意错误文本里抹掉（适配层所有对外消息都要过一遍） */
+function redactSecrets(s, secrets) {
+	let out = String(s || '');
+	for (const sec of secrets || []) {
+		if (sec && typeof sec === 'string') out = out.split(sec).join('***');
+	}
+	return out;
+}
+
+/* Node http/https 的 JSON 请求（错误经 secrets 抹除，不回显令牌）。
+ * 返回 { ok, status, json, text, err }；GET 请求跟随 30x 重定向。 */
+function apiRequest(opts) {
+	return new Promise((resolve) => {
+		let u;
+		try {
+			u = new URL(opts.url);
+		} catch (e) {
+			resolve({ ok: false, status: 0, err: '地址无效' });
+			return;
+		}
+		const mod = u.protocol === 'http:' ? httpMod : httpsMod;
+		const req = mod.request(u, { method: opts.method || 'GET', headers: opts.headers || {} }, (res) => {
+			const loc = res.headers && res.headers.location;
+			if ([301, 302, 307, 308].includes(res.statusCode) && loc && !opts.body && !opts.stream) {
+				res.resume();
+				resolve(apiRequest({ ...opts, url: new URL(loc, u).href }));
+				return;
+			}
+			const chunks = [];
+			res.on('data', (c) => chunks.push(c));
+			res.on('end', () => {
+				const text = Buffer.concat(chunks).toString('utf8');
+				let json = null;
+				try {
+					json = text ? JSON.parse(text) : null;
+				} catch (e) { /* 非 JSON 响应原样保留 text */ }
+				resolve({ ok: res.statusCode >= 200 && res.statusCode < 300, status: res.statusCode, json, text, err: '' });
+			});
+			res.on('error', () => resolve({ ok: false, status: res.statusCode || 0, err: '读取响应失败' }));
+		});
+		req.on('error', (e) =>
+			resolve({ ok: false, status: 0, err: redactSecrets(String((e && e.message) || e), opts.secrets) })
+		);
+		if (opts.timeoutMs) req.setTimeout(opts.timeoutMs, () => req.destroy(new Error('请求超时')));
+		if (opts.body != null) req.end(opts.body);
+		else req.end();
+	});
+}
+
+/* Gitea 附件上传的 multipart 首尾帧（纯函数，便于测试边界长度计算） */
+function buildMultipartParts(filename) {
+	const boundary = '----smBoundary' + crypto.randomBytes(12).toString('hex');
+	const safeName = String(filename || 'attachment').replace(/["\\\r\n]/g, '_');
+	const head = Buffer.from(
+		`--${boundary}\r\n` +
+			`Content-Disposition: form-data; name="attachment"; filename="${safeName}"\r\n` +
+			'Content-Type: application/octet-stream\r\n\r\n',
+		'utf8'
+	);
+	const tail = Buffer.from(`\r\n--${boundary}--\r\n`, 'utf8');
+	return { boundary, head, tail };
+}
+
+/* 流式上传单个附件：Node http 直传，onProgress 上报文件字节进度。
+ * （requestUrl 没有上传进度回调，这里必须走底层模块。） */
+function streamUploadTo(opts) {
+	return new Promise((resolve) => {
+		let u;
+		try {
+			u = new URL(opts.url);
+		} catch (e) {
+			resolve({ ok: false, status: 0, err: '地址无效' });
+			return;
+		}
+		const mod = u.protocol === 'http:' ? httpMod : httpsMod;
+		const size = Number(opts.size) || 0;
+		let head = null;
+		let tail = null;
+		const headers = { ...(opts.headers || {}) };
+		let contentLength = size;
+		if (opts.multipart) {
+			const p = buildMultipartParts(opts.name || 'attachment');
+			head = p.head;
+			tail = p.tail;
+			contentLength = size + p.head.length + p.tail.length;
+			headers['Content-Type'] = 'multipart/form-data; boundary=' + p.boundary;
+		} else {
+			headers['Content-Type'] = 'application/octet-stream';
+		}
+		headers['Content-Length'] = contentLength;
+		const req = mod.request(u, { method: 'POST', headers }, (res) => {
+			const chunks = [];
+			// 响应流必须挂 error 监听：上传中断连接重置时 IncomingMessage 会发 error，
+			// 无监听会抛未捕获异常而不是走 resolve
+			res.on('error', (e) =>
+				resolve({ ok: false, status: res.statusCode || 0, err: redactSecrets(String((e && e.message) || e), opts.secrets) })
+			);
+			res.on('data', (c) => chunks.push(c));
+			res.on('end', () => {
+				const text = Buffer.concat(chunks).toString('utf8');
+				let json = null;
+				try {
+					json = text ? JSON.parse(text) : null;
+				} catch (e) { /* 保留原文 */ }
+				resolve({ ok: res.statusCode >= 200 && res.statusCode < 300, status: res.statusCode, json, text });
+			});
+		});
+		req.on('error', (e) => resolve({ ok: false, status: 0, err: redactSecrets(String((e && e.message) || e), opts.secrets) }));
+		const pt = new PassThrough();
+		pt.pipe(req);
+		if (head) pt.write(head);
+		let written = 0;
+		const src = fs.createReadStream(opts.filePath);
+		src.on('data', (c) => {
+			written += c.length;
+			if (opts.onProgress) opts.onProgress(written, size);
+		});
+		src.on('error', (e) => {
+			req.destroy();
+			resolve({ ok: false, status: 0, err: '读取文件失败：' + String((e && e.message) || e) });
+		});
+		src.pipe(pt, { end: false });
+		src.on('end', () => {
+			if (tail) pt.write(tail);
+			pt.end();
+		});
+	});
+}
+
+/* ---------------- 发版：平台识别与适配层 ---------------- */
+
+/* 从 git 远端地址推导平台与 API 位置。
+ * GitHub 固定 api.github.com；其余按 Gitea 处理：取 owner/repo 之前的路径作为站点根，
+ * API = 站点根 + /api/v1。SSH 远端无法得知网页端口，用 siteOverrides（host -> 站点根，对话框里学习）。 */
+function parseReleaseTarget(rawUrl, siteOverrides = {}) {
+	if (!rawUrl || isLocalSource(rawUrl)) return null;
+	let url;
+	try {
+		url = validRemote(rawUrl);
+	} catch (e) {
+		return null;
+	}
+	let pathname = decodeURIComponent(url.pathname).replace(/\/+$/, '');
+	if (pathname.toLowerCase().endsWith('.git')) pathname = pathname.slice(0, -4);
+	const parts = pathname.split('/').filter(Boolean);
+	if (parts.length < 2) return null;
+	const owner = parts[parts.length - 2];
+	const repo = parts[parts.length - 1];
+	if (url.hostname.toLowerCase() === 'github.com') {
+		return { kind: 'github', apiBase: 'https://api.github.com', webBase: 'https://github.com', owner, repo, host: url.host };
+	}
+	const origin = url.protocol + '//' + url.host;
+	const override = siteOverrides[url.host] || siteOverrides[url.hostname] || '';
+	const siteRoot = String(override).replace(/\/+$/, '') || (parts.length > 2 ? origin + '/' + parts.slice(0, -2).join('/') : origin);
+	return {
+		kind: 'gitea',
+		apiBase: siteRoot + '/api/v1',
+		webBase: siteRoot,
+		owner,
+		repo,
+		host: url.host,
+		siteRoot,
+		derived: !override,
+	};
+}
+
+class ReleaseAdapter {
+	constructor(target, token) {
+		this.t = target;
+		this.token = token || '';
+		this.kind = target.kind;
+	}
+	get secrets() {
+		return [this.token];
+	}
+	redact(s) {
+		return redactSecrets(s, this.secrets);
+	}
+	headers(extra) {
+		const h = {
+			Accept: 'application/json',
+			'User-Agent': 'obsidian-submodule-manager',
+			...(this.token ? { Authorization: 'token ' + this.token } : {}),
+			...extra,
+		};
+		return h;
+	}
+	repoApi(p) {
+		return `${this.t.apiBase}/repos/${encodeURIComponent(this.t.owner)}/${encodeURIComponent(this.t.repo)}${p}`;
+	}
+	async request(method, url, payload, timeoutMs = 30000) {
+		const r = await apiRequest({
+			method,
+			url,
+			headers: this.headers(payload != null ? { 'Content-Type': 'application/json' } : {}),
+			body: payload != null ? JSON.stringify(payload) : null,
+			secrets: this.secrets,
+			timeoutMs,
+		});
+		return r;
+	}
+	get(url) {
+		return this.request('GET', url);
+	}
+	errText(r, fallback) {
+		const detail = (r.json && (r.json.message || r.json.error)) || r.err || r.text || fallback || '';
+		return this.redact(String(detail)).slice(0, 300);
+	}
+	compareUrl(a, b) {
+		return `${this.t.webBase}/${this.t.owner}/${this.t.repo}/compare/${encodeURIComponent(a)}...${encodeURIComponent(b)}`;
+	}
+	assetsOf(rel) {
+		return rel && Array.isArray(rel.assets) ? rel.assets : [];
+	}
+	releaseUrl(rel) {
+		return (rel && (rel.html_url || rel.external_url)) || '';
+	}
+}
+
+class GiteaAdapter extends ReleaseAdapter {
+	async listReleases(limit = 12) {
+		return this.request('GET', this.repoApi(`/releases?limit=${limit}&page=1`));
+	}
+	async getReleaseByTag(tag) {
+		return this.request('GET', this.repoApi(`/releases/tags/${encodeURIComponent(tag)}`));
+	}
+	async createRelease(p) {
+		return this.request('POST', this.repoApi('/releases'), {
+			tag_name: p.tag,
+			target_commitish: p.sha || '',
+			name: p.title,
+			body: p.body,
+			draft: true,
+			prerelease: false,
+		});
+	}
+	async patchRelease(id, payload) {
+		return this.request('PATCH', this.repoApi('/releases/' + id), payload);
+	}
+	async deleteRelease(id) {
+		return this.request('DELETE', this.repoApi('/releases/' + id));
+	}
+	async uploadAsset(release, filePath, name, size, onProgress) {
+		return streamUploadTo({
+			url: this.repoApi(`/releases/${release.id}/assets?name=${encodeURIComponent(name)}`),
+			headers: this.headers({}),
+			filePath,
+			size,
+			multipart: true,
+			name,
+			onProgress,
+			secrets: this.secrets,
+		});
+	}
+	async deleteAsset(release, assetId) {
+		return this.request('DELETE', this.repoApi(`/releases/${release.id}/assets/${assetId}`));
+	}
+	/* 实例附件限制（单文件上限 MB、类型白名单）；读取失败返回 null（按不限处理） */
+	async limits() {
+		const r = await this.request('GET', this.t.apiBase + '/settings/attachment', null, 15000);
+		if (!r.ok || !r.json) return null;
+		return {
+			maxSizeBytes: Number(r.json.max_size) > 0 ? Number(r.json.max_size) * 1024 * 1024 : 0,
+			allowedTypes: Array.isArray(r.json.allowed_types) ? r.json.allowed_types : [],
+		};
+	}
+	async whoAmI() {
+		const u = await this.request('GET', this.t.apiBase + '/user', null, 15000);
+		if (!u.ok) return { ok: false, err: this.errText(u, '连接失败') };
+		const v = await this.request('GET', this.t.apiBase + '/version', null, 15000);
+		return { ok: true, login: (u.json && u.json.login) || '?', version: (v.ok && v.json && v.json.version) || '' };
+	}
+	assetDigest(asset) {
+		return '';
+	}
+}
+
+class GithubAdapter extends ReleaseAdapter {
+	async listReleases(limit = 12) {
+		return this.request('GET', this.repoApi(`/releases?per_page=${limit}`));
+	}
+	async getReleaseByTag(tag) {
+		return this.request('GET', this.repoApi(`/releases/tags/${encodeURIComponent(tag)}`));
+	}
+	async createRelease(p) {
+		return this.request('POST', this.repoApi('/releases'), {
+			tag_name: p.tag,
+			target_commitish: p.sha || '',
+			name: p.title,
+			body: p.body,
+			draft: true,
+			prerelease: false,
+		});
+	}
+	async patchRelease(id, payload) {
+		return this.request('PATCH', this.repoApi('/releases/' + id), payload);
+	}
+	async deleteRelease(id) {
+		return this.request('DELETE', this.repoApi('/releases/' + id));
+	}
+	async uploadAsset(release, filePath, name, size, onProgress) {
+		const base = String(release.upload_url || '').replace(/\{[^}]*\}\s*$/, '');
+		if (!base) return { ok: false, status: 0, err: 'Release 响应缺少上传地址' };
+		return streamUploadTo({
+			url: `${base}?name=${encodeURIComponent(name)}`,
+			headers: this.headers({}),
+			filePath,
+			size,
+			multipart: false,
+			onProgress,
+			secrets: this.secrets,
+		});
+	}
+	async deleteAsset(release, assetId) {
+		return this.request('DELETE', this.repoApi('/releases/assets/' + assetId));
+	}
+	async limits() {
+		return { maxSizeBytes: 2 * 1024 * 1024 * 1024, allowedTypes: [] }; // GitHub 单文件上限 2 GiB
+	}
+	async whoAmI() {
+		const u = await this.request('GET', this.t.apiBase + '/user', null, 15000);
+		return u.ok ? { ok: true, login: (u.json && u.json.login) || '?', version: '' } : { ok: false, err: this.errText(u, '连接失败') };
+	}
+	assetDigest(asset) {
+		return asset && asset.digest ? String(asset.digest).replace(/^sha256:/i, '') : '';
+	}
+}
+
+function makeAdapter(target, token) {
+	return target.kind === 'github' ? new GithubAdapter(target, token) : new GiteaAdapter(target, token);
+}
+
+/* 探测本机 gh CLI 的登录令牌（GitHub 优先用 gh；找不到或未登录返回 ''） */
+async function probeGhToken() {
+	for (const bin of ['gh', '/opt/homebrew/bin/gh', '/usr/local/bin/gh', '/usr/bin/gh']) {
+		const r = await runProcess(bin, ['auth', 'token'], 10000);
+		const tok = r.out.trim();
+		if (r.ok && /^[A-Za-z0-9_]{20,}$/.test(tok)) return tok;
+	}
+	return '';
+}
+
+/* ---------------- 发版：版本（tag）逻辑 ---------------- */
+
+/* 识别仓库已有 tag 的写法：语义版本 / 日期型 / 其他 */
+function classifyTags(tags) {
+	const semver = [];
+	const dates = [];
+	const others = [];
+	for (const t of tags || []) {
+		const m = String(t).match(/^(v?)(\d+)\.(\d+)\.(\d+)(-[0-9A-Za-z.-]+)?$/);
+		if (m) {
+			semver.push({ tag: t, v: m[1] === 'v', major: +m[2], minor: +m[3], patch: +m[4], suffix: m[5] || '' });
+			continue;
+		}
+		const d = String(t).match(/^(.+)-(\d{8})-(\d{4})(-r\d+)?$/);
+		if (d) {
+			dates.push({ tag: t, prefix: d[1], stamp: d[2] + '-' + d[3], retry: d[4] || '' });
+			continue;
+		}
+		others.push(t);
+	}
+	semver.sort((a, b) => a.major - b.major || a.minor - b.minor || a.patch - b.patch || (a.suffix < b.suffix ? -1 : 1));
+	dates.sort((a, b) => (a.prefix + a.stamp + a.retry).localeCompare(b.prefix + b.stamp + b.retry));
+	return { semver, dates, others };
+}
+
+function pad2(n) {
+	return String(n).padStart(2, '0');
+}
+function dateStamp(now) {
+	const d = now || new Date();
+	return `${d.getFullYear()}${pad2(d.getMonth() + 1)}${pad2(d.getDate())}-${pad2(d.getHours())}${pad2(d.getMinutes())}`;
+}
+
+/* 日期型建议：撞名加 -rN（与 thesis-release 同规则） */
+function nextDateTag(existingTags, prefix, now) {
+	const tags = new Set(existingTags || []);
+	const stamp = dateStamp(now);
+	const base = `${prefix}-${stamp}`;
+	if (!tags.has(base)) return base;
+	for (let n = 2; n < 100; n++) {
+		const t = `${base}-r${n}`;
+		if (!tags.has(t)) return t;
+	}
+	return `${base}-r${Date.now()}`;
+}
+
+/* 版本建议：语义版本按同系列最近 tag 给 patch/minor/major 三个候选；
+ * 日期型沿已有前缀递增；带不带 v 跟随仓库习惯。 */
+function suggestVersions(tags, now, pref = 'semver') {
+	const c = classifyTags(tags);
+	const semverSug = [];
+	const dateSug = [];
+	const last = c.semver[c.semver.length - 1];
+	if (last && !last.suffix) {
+		const p = (s) => (last.v ? 'v' : '') + s;
+		semverSug.push({ value: p(`${last.major}.${last.minor}.${last.patch + 1}`), label: 'patch' });
+		semverSug.push({ value: p(`${last.major}.${last.minor + 1}.0`), label: 'minor' });
+		semverSug.push({ value: p(`${last.major + 1}.0.0`), label: 'major' });
+	}
+	const prefixes = [...new Set(c.dates.map((d) => d.prefix))].slice(-3);
+	for (const px of prefixes) dateSug.push({ value: nextDateTag(tags, px, now), label: '日期 ' + px });
+	const ordered = pref === 'date' ? [...dateSug, ...semverSug] : [...semverSug, ...dateSug];
+	return { suggestions: ordered, all: [...semverSug, ...dateSug], classify: c };
+}
+
+/* git refname 合法性（git-check-ref-format 的常用子集），非法时抛出带原因的错误 */
+function validateTagName(name) {
+	if (!name) throw new Error('请输入版本号（tag 名）。');
+	if (name !== name.trim()) throw new Error('版本号首尾不能有空格。');
+	if (/[\s~^:?*[\\\x00-\x1f\x7f]/.test(name)) throw new Error('版本号含非法字符（空格或 ~ ^ : ? * [ \\ 等）。');
+	if (name.startsWith('.') || name.startsWith('/') || name.startsWith('-') || name.endsWith('/') || name.endsWith('.'))
+		throw new Error('版本号不能以 "." "/" "-" 开头，也不能以 "/" "." 结尾。');
+	if (name.includes('..') || name.includes('//') || name.includes('@{') || name === '@' || name.endsWith('.lock'))
+		throw new Error('版本号含 git 不允许的写法（.. // @{ .lock 等）。');
+	if (name.split('/').some((seg) => seg.startsWith('.'))) throw new Error('版本号的路径段不能以 "." 开头。');
+	return name;
+}
+
+/* 把文件名里的旧版本号换成新版本号（带不带 v 都试；没出现旧版本号则原样返回） */
+function swapVersionInName(name, oldTag, newTag) {
+	let out = String(name || '');
+	if (!oldTag || !newTag || oldTag === newTag) return out;
+	if (out.includes(oldTag)) return out.split(oldTag).join(newTag);
+	const bareOld = oldTag.replace(/^v/, '');
+	const bareNew = newTag.replace(/^v/, '');
+	if (bareOld && bareOld !== oldTag && bareOld.length >= 4 && out.includes(bareOld)) return out.split(bareOld).join(bareNew);
+	return out;
+}
+
+/* 上传名规则：<名称>-<tag>.<扩展名>；名称里已含该版本号则不重复加 */
+function uploadNameFor(baseName, tag, enabled) {
+	if (!enabled || !tag) return baseName;
+	const dot = baseName.lastIndexOf('.');
+	const stem = dot > 0 ? baseName.slice(0, dot) : baseName;
+	const ext = dot > 0 ? baseName.slice(dot) : '';
+	if (stem.toLowerCase().includes(String(tag).toLowerCase())) return baseName;
+	return `${stem}-${tag}${ext}`;
+}
+
+function checksumsFileName(repoShort, tag) {
+	return `${repoShort}-checksums-${tag}.sha256`;
+}
+function buildChecksumsText(pairs) {
+	// pairs: [{uploadName, sha256}]，输出 sha256sum -c 兼容格式（两个空格）
+	return pairs
+		.slice()
+		.sort((a, b) => a.uploadName.localeCompare(b.uploadName))
+		.map((p) => `${p.sha256}  ${p.uploadName}`)
+		.join('\n') + '\n';
+}
+
+/* ---------------- 发版：工作区扫描 ---------------- */
+
+const DOC_EXTS = new Set(['pdf', 'docx', 'pptx', 'xlsx', 'md', 'zip', 'png', 'jpg', 'jpeg', 'gif', 'webp', 'svg']);
+const fileExt = (p) => {
+	const b = p.split('/').pop();
+	const i = b.lastIndexOf('.');
+	return i > 0 ? b.slice(i + 1).toLowerCase() : '';
+};
+
+/* 列出子仓库工作区全部文件（含被 .gitignore 忽略与未跟踪），并标 git 状态。
+ * status --porcelain 会把整个被忽略的目录折叠成一条（secret/），
+ * 所以忽略文件单独用 ls-files -o -i --exclude-standard 展开。
+ * 返回 [{ path: 'a/b.md', status: 'clean'|'staged'|'modified'|'untracked'|'ignored' }] */
+async function scanWorkspace(abs, git) {
+	const map = new Map();
+	const st = await git(['status', '--porcelain=v1', '-z', '--untracked-files=all']);
+	if (st.ok) {
+		const toks = st.out.split('\0');
+		for (let i = 0; i < toks.length; i++) {
+			const line = toks[i];
+			if (!line || line.length < 4) continue;
+			const xy = line.slice(0, 2);
+			let p = line.slice(3);
+			if (xy[0] === 'R' || xy[0] === 'C') i++; // rename/copy 的 -z 格式带第二个路径字段
+			if (!p || p.endsWith('/') || p.split('/').some((s) => s === '.git' || s === '..')) continue;
+			if (/[\r\n]/.test(p)) continue;
+			let status = 'modified';
+			if (xy === '??') status = 'untracked';
+			else if (xy === '!!') status = 'ignored';
+			else if (xy[0] !== ' ') status = 'staged';
+			map.set(p, status);
+		}
+	}
+	const tr = await git(['ls-files', '-z']);
+	if (tr.ok) {
+		for (const p of tr.out.split('\0')) {
+			if (!p || map.has(p) || /[\r\n]/.test(p)) continue;
+			map.set(p, 'clean');
+		}
+	}
+	const ig = await git(['ls-files', '-z', '-o', '-i', '--exclude-standard']);
+	if (ig.ok) {
+		for (const p of ig.out.split('\0')) {
+			if (!p || map.has(p) || p.endsWith('/') || /[\r\n]/.test(p)) continue;
+			if (p.split('/').some((s) => s === '.git' || s === '..')) continue;
+			map.set(p, 'ignored');
+		}
+	}
+	return [...map.entries()].map(([p, status]) => ({ path: p, status }));
+}
+
+const STATUS_LABELS = { clean: '', staged: '已暂存', modified: '已修改', untracked: '未跟踪', ignored: '已忽略' };
+
+/* ---------------- 发版：子仓库 git 操作 ---------------- */
+
+class ReleaseGit {
+	constructor(git) {
+		this.git = git; // (args) => Promise<{ok,out,err}>，已绑定子仓库目录
+	}
+
+	async state() {
+		const b = await this.git(['rev-parse', '--abbrev-ref', 'HEAD']);
+		const branch = b.ok ? b.out.trim() : '?';
+		const s = await this.git(['rev-parse', 'HEAD']);
+		const sha = s.ok ? s.out.trim() : '';
+		const d = await this.git(['status', '--porcelain', '-uall']);
+		const dirty = d.ok ? countLines(d.out) : 0;
+		const namesR = await this.git(['remote']);
+		const names = namesR.ok ? namesR.out.split('\n').map((x) => x.trim()).filter(Boolean) : [];
+		const name = names.includes('origin') ? 'origin' : names[0] || '';
+		const urlR = name ? await this.git(['remote', 'get-url', name]) : { ok: false, out: '' };
+		const url = urlR.ok ? urlR.out.trim() : '';
+		const up = await this.git(['rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{u}']);
+		let unpushed = 0;
+		let unpushedNote = '';
+		if (!up.ok) unpushedNote = '分支未设置上游';
+		else {
+			const c = await this.git(['rev-list', '--count', `${up.out.trim()}..HEAD`]);
+			if (c.ok) unpushed = parseInt(c.out, 10) || 0;
+		}
+		return { branch, sha, dirty, remoteName: name, remoteUrl: url, unpushed, unpushedNote };
+	}
+
+	/* 本地 tag -> 指向提交的 sha 映射 + 远端 tag 名集合（ls-remote，剥掉 ^{}）。
+	 * 附注 tag 的 %(objectname) 是 tag 对象本身，用 %(*objectname) 解引用到提交；
+	 * 轻量 tag 的 *objectname 为空，回退 %(objectname)（即提交）。 */
+	async tagList(remoteName) {
+		const local = new Map();
+		const lr = await this.git(['tag', '--list', '--format=%(refname:short)%09%(*objectname)%09%(objectname)']);
+		if (lr.ok) {
+			for (const line of lr.out.split('\n')) {
+				const [t, peeled, obj] = line.split('\t');
+				if (t) local.set(t, ((peeled || obj) || '').trim());
+			}
+		}
+		const remote = new Set();
+		if (remoteName) {
+			const rr = await this.git(['ls-remote', '--tags', remoteName]);
+			if (rr.ok) {
+				for (const line of rr.out.split('\n')) {
+					const ref = line.split('\t')[1];
+					if (!ref || !ref.startsWith('refs/tags/')) continue;
+					remote.add(ref.slice('refs/tags/'.length).replace(/\^\{\}$/, ''));
+				}
+			}
+		}
+		return { local, remote };
+	}
+
+	async commitsSince(oldTag, limit = 40) {
+		const range = oldTag ? `${oldTag}..HEAD` : 'HEAD';
+		const r = await this.git(['log', '--oneline', '--no-decorate', '-n', String(limit), range]);
+		return r.ok ? r.out.split('\n').filter(Boolean) : [];
+	}
+
+	/* 建 tag：本地已存在且指向同一提交则跳过（续传场景）；指向不同提交则报错换版本 */
+	async createTag(tag, note, sha) {
+		const has = await this.git(['rev-parse', '-q', '--verify', `refs/tags/${tag}`]);
+		if (has.ok) {
+			const pt = await this.git(['rev-parse', `${tag}^{commit}`]);
+			if (pt.ok && pt.out.trim() === sha) return { skipped: true };
+			throw new Error(`本地已有 tag ${tag}，但指向不同提交（${shortSha(pt.out.trim())}）。请换一个版本号。`);
+		}
+		const args = note ? ['-a', tag, '-m', note, sha] : [tag, sha];
+		const r = await this.git(['tag', ...args]);
+		if (!r.ok) throw new Error('创建 tag 失败：' + redactGit(r.err).slice(0, 300));
+		return { skipped: false };
+	}
+
+	async pushTag(remoteName, tag) {
+		const r = await this.git(['push', remoteName, `refs/tags/${tag}:refs/tags/${tag}`]);
+		if (!r.ok) throw new Error('推送 tag 失败：' + redactGit(r.err).slice(0, 300));
+		const v = await this.git(['ls-remote', '--tags', remoteName, `refs/tags/${tag}`]);
+		if (!v.ok || !v.out.includes(`refs/tags/${tag}`)) throw new Error('无法确认远端 tag，请检查网络后重试。');
+	}
+
+	async deleteTagLocal(tag) {
+		await this.git(['tag', '-d', tag]);
+	}
+	async deleteTagRemote(remoteName, tag) {
+		const r = await this.git(['push', remoteName, `:refs/tags/${tag}`]);
+		return r.ok;
+	}
+}
+
+/* ---------------- 发版对话框 ---------------- */
+
+const RELEASE_MODES = { release: '正式发布', pre: '预发布', draft: '草稿' };
+
+class ReleaseModal extends Modal {
+	constructor(view, row) {
+		super(view.app);
+		this.view = view;
+		this.plugin = view.plugin;
+		this.row = row;
+		this.abs = path.join(view.repoRoot || '', row.path);
+		this.git = (args) => this.plugin.git(args, this.abs);
+		this.rg = new ReleaseGit(this.git);
+		this.r = this.plugin.settings.release;
+		this.closed = false;
+		this.busy = false;
+		this.state = null;
+		this.target = null;
+		this.adapter = null;
+		this.tagInfo = { local: new Map(), remote: new Set() };
+		this.remoteTagState = { exists: false, release: null };
+		this.history = (this.r.history && this.r.history[row.path]) || null;
+		this.draft = null; // { tag, release, uploadedNames }
+		this.prevAssets = null; // { tag, names }（插件接手前发的上一版，退化为按文件名匹配）
+		this.files = [];
+		this.manual = new Map(); // path -> bool（用户手动勾选优先于默认值）
+		this.uploadedNames = []; // 续传时远端已有的附件名
+		this.filter = 'doc';
+		this.search = '';
+		this.renameOn = true;
+		this.wantSha = false;
+		this.mode = 'release';
+		this.tag = '';
+		this.tagNote = '';
+		this.titleTouched = false;
+		this.bodyTouched = false;
+		this.connState = 'pending'; // pending | ok | noToken | fail | noTarget
+		this.connText = '';
+		this.fatalMsg = '';
+		this.defaultSet = new Set();
+		this.maxSizeBytes = 0;
+		this.goneCount = 0;
+		this._pendingRelease = null;
+		this._pendingTag = '';
+	}
+
+	onOpen() {
+		this.modalEl.addClass('sm-release-modal');
+		this.contentEl.addClass('sm-release');
+		this.titleEl.setText(`发版 · ${shortName(this.row.path)}`);
+		this.contentEl.createDiv({ cls: 'sm-empty', text: '正在检查仓库与远端…' });
+		this.init();
+	}
+
+	onClose() {
+		this.closed = true;
+	}
+
+	fatal(msg) {
+		this.fatalMsg = msg;
+		this.contentEl.empty();
+		this.contentEl.createDiv({ cls: 'sm-report is-alert', text: msg });
+		const btns = this.contentEl.createDiv({ cls: 'sm-modal-btns' });
+		btns.createEl('button', { text: '关闭' }).onclick = () => this.close();
+	}
+
+	async init() {
+		try {
+			this.state = await this.rg.state();
+			if (this.state.branch === 'HEAD' || !this.state.sha) {
+				this.fatal('该子仓库处于分离头指针（detached HEAD），发版产生的 tag 不属于任何分支。请先切回分支再发版。');
+				return;
+			}
+			this.target = this.state.remoteUrl ? parseReleaseTarget(this.state.remoteUrl, this.r.giteaSites) : null;
+			if (!this.state.remoteUrl || isLocalSource(this.state.remoteUrl)) this.target = null;
+			this.renderShell();
+			this.renderChecks();
+			await this.probePlatform();
+			await this.probeTags();
+			await this.probeHistory();
+			if (this.draft) this.renderChecks(); // 草稿横幅
+			await this.scanFiles();
+			this.renderVersion();
+			this.renderNotes();
+			this.renderFiles();
+			this.renderMode();
+			this.summaryBox = this.formBox.createDiv({ cls: 'sm-rel-summary' });
+			this.updateTagDerived();
+		} catch (e) {
+			if (!this.closed) this.fatal('发版前检查失败：' + String((e && e.message) || e).slice(0, 300));
+		}
+	}
+
+	/* ---- 数据探查 ---- */
+
+	async probePlatform() {
+		if (!this.target) {
+			this.connState = 'noTarget';
+			this.renderChecks();
+			return;
+		}
+		const kind = this.target.kind;
+		const token = kind === 'github' ? await this.plugin.resolveGithubToken() : this.plugin.resolveGiteaToken();
+		this.adapter = makeAdapter(this.target, token);
+		if (!token) {
+			this.connState = 'noToken';
+			this.connText = kind === 'github' ? 'GitHub 未配置令牌（也没有检测到本机 gh CLI）。' : 'Gitea 未配置访问令牌。';
+		} else {
+			await this.testConnection();
+		}
+		this.renderChecks();
+	}
+
+	async testConnection() {
+		this.connState = 'pending';
+		this.connText = '正在测试连接…';
+		this.renderChecks();
+		const r = await this.adapter.whoAmI();
+		if (this.closed) return;
+		if (r.ok) {
+			this.connState = 'ok';
+			const plat = this.target.kind === 'gitea' ? 'Gitea' + (r.version ? ' ' + r.version : '') : 'GitHub';
+			this.connText = `已连接 ${r.login}（${plat}）`;
+		} else {
+			this.connState = 'fail';
+			this.connText = '连接失败：' + r.err;
+		}
+		this.renderChecks();
+	}
+
+	async probeTags() {
+		if (!this.state.remoteName) return;
+		this.tagInfo = await this.rg.tagList(this.state.remoteName);
+	}
+
+	async probeHistory() {
+		// 上次中断的草稿：远端核对仍在才提供续传；网络失败时保留记录，不当作「草稿不存在」
+		if (this.history && this.history.draft && this.adapter) {
+			const rel = await this.adapter.getReleaseByTag(this.history.draft.tag).catch(() => ({ ok: false, status: 0 }));
+			const networkFail = !rel.ok && !rel.status; // 没拿到 HTTP 状态 = 网络层失败
+			if (rel.ok && rel.json && rel.json.draft) {
+				this.draft = { tag: this.history.draft.tag, release: rel.json };
+				this.uploadedNames = this.adapter.assetsOf(rel.json).map((a) => a.name);
+			} else if (!networkFail) {
+				// 只有确认远端没有草稿（404 / 已转正）才清除本地续传记录
+				delete this.r.history[this.row.path].draft;
+				this.plugin.saveSettings();
+			}
+		}
+		// 本地没有上一版记录时，取远端最近一个正式 Release 的附件清单做退化匹配
+		if (this.adapter && !(this.history && this.history.lastFiles && this.history.lastFiles.length)) {
+			const list = await this.adapter.listReleases(5).catch(() => ({ ok: false }));
+			if (list.ok && Array.isArray(list.json)) {
+				const rel = list.json.find((x) => !x.draft) || null;
+				if (rel && this.adapter.assetsOf(rel).length) {
+					this.prevAssets = { tag: rel.tag_name, names: this.adapter.assetsOf(rel).map((a) => a.name) };
+				}
+			}
+		}
+	}
+
+	async scanFiles() {
+		const rows = await scanWorkspace(this.abs, this.git);
+		const excludes = parseGlobs(this.r.excludeGlobs);
+		// 平台单附件上限：Gitea 读实例设置（/settings/attachment）；GitHub 固定 2 GiB
+		if (this.adapter && !this.maxSizeBytes) {
+			const lim = await this.adapter.limits().catch(() => null);
+			if (lim && lim.maxSizeBytes > 0) this.maxSizeBytes = lim.maxSizeBytes;
+		}
+		const now = Date.now();
+		const gone = [];
+		const alive = [];
+		for (const f of rows) {
+			f.doc = DOC_EXTS.has(fileExt(f.path));
+			f.excluded = isExcludedRel(f.path, excludes);
+			const st = await fs.promises.stat(path.join(this.abs, f.path)).catch(() => null);
+			if (!st) {
+				// 已暂存删除等场景：工作区里已没有这个文件，不可作为附件
+				gone.push(f.path);
+				continue;
+			}
+			f.size = st.size;
+			f.mtime = st.mtimeMs;
+			f.oversize = this.maxSizeBytes > 0 && f.size > this.maxSizeBytes;
+			f.uploaded = false;
+			f.hash = '';
+			f.ageDays = Math.floor((now - f.mtime) / 86400000);
+			alive.push(f);
+		}
+		this.files = alive;
+		this.excludedCount = alive.filter((f) => f.excluded).length;
+		this.goneCount = gone.length;
+	}
+
+	/* ---- 勾选与命名 ---- */
+
+	effectiveChecked(f) {
+		if (f.excluded || f.oversize) return false;
+		if (f.uploaded) return true;
+		if (this.manual.has(f.path)) return !!this.manual.get(f.path);
+		return this.defaultSet ? this.defaultSet.has(f.path) : false;
+	}
+
+	checkedRows() {
+		return this.files.filter((f) => this.effectiveChecked(f));
+	}
+
+	computeDefaults() {
+		const set = new Set();
+		const tag = this.tag;
+		const h = this.history;
+		if (h && h.lastFiles && h.lastFiles.length && h.lastTag) {
+			for (const rec of h.lastFiles) {
+				const base = rec.local.split('/').pop();
+				const cands = new Set([rec.local, swapVersionInName(base, h.lastTag, tag)]);
+				for (const c of cands) {
+					if (!c) continue;
+					let hit = this.files.find((f) => f.path === c);
+					if (!hit) {
+						const cb = c.split('/').pop();
+						hit = this.files.find((f) => f.path.split('/').pop() === cb);
+					}
+					if (hit) {
+						set.add(hit.path);
+						break;
+					}
+				}
+			}
+		} else if (this.prevAssets && this.prevAssets.names.length && this.prevAssets.tag) {
+			// 退化为按文件名匹配：本地文件名与上一版附件名一致，或去掉旧版本号后一致
+			for (const name of this.prevAssets.names) {
+				const stripped = String(name).split(this.prevAssets.tag).join('');
+				let hit = this.files.find((f) => f.path.split('/').pop() === name);
+				if (!hit) {
+					hit = this.files.find((f) => {
+						const b = f.path.split('/').pop();
+						return b === name || b.split(tag || '').join('') === stripped || String(name).split(b).join('') === '';
+					});
+				}
+				if (hit) set.add(hit.path);
+			}
+		} else {
+			// 第一次发版：默认勾选最近修改的文档（90 天内，最多 5 个）
+			const docs = this.files
+				.filter((f) => f.doc && !f.excluded)
+				.sort((a, b) => b.mtime - a.mtime)
+				.slice(0, 5);
+			for (const f of docs) if (f.ageDays <= 90) set.add(f.path);
+		}
+		this.defaultSet = set;
+	}
+
+	computeUploadName(f) {
+		const base = f.path.split('/').pop();
+		return uploadNameFor(base, this.tag, this.renameOn);
+	}
+
+	/* 版本号输入后的派生更新：校验、冲突检查、上传名、默认勾选、摘要 */
+	updateTagDerived() {
+		this.tag = (this.tagInput && this.tagInput.value.trim()) || '';
+		this.tagHintEl.empty();
+		try {
+			validateTagName(this.tag);
+		} catch (e) {
+			if (this.tag) this.tagHintEl.createDiv({ cls: 'sm-rel-warn', text: e.message });
+		}
+		if (this.tag && this.tagInfo.remote.has(this.tag)) {
+			this.remoteTagState = { exists: true, release: null, checking: true };
+			this.tagHintEl.createDiv({ cls: 'sm-rel-muted', text: '远端已有此 tag，正在检查是否已有 Release…' });
+			this.checkRemoteTag(this.tag);
+		} else {
+			this.remoteTagState = { exists: false, release: null };
+			if (this.tag && this.tagInfo.local.has(this.tag)) {
+				const lsha = this.tagInfo.local.get(this.tag) || '';
+				if (lsha && this.state && lsha.startsWith(this.state.sha.slice(0, 7))) {
+					this.tagHintEl.createDiv({ cls: 'sm-rel-muted', text: '本地已有同名 tag（指向当前提交），将直接推送。' });
+				}
+			}
+		}
+		if (this.tag && !this.titleTouched && this.titleInput) this.titleInput.value = this.tag;
+		if (!this.tag && !this.titleTouched && this.titleInput) this.titleInput.value = '';
+		this.computeDefaults();
+		this.renderFiles();
+		this.renderSummary();
+	}
+
+	async checkRemoteTag(tag) {
+		if (!this.adapter || this.connState !== 'ok') {
+			// 未连接时无法核对是否已有 Release；发布本身也会被「平台未连接」拦下
+			this.remoteTagState = { exists: true, release: null, unknown: true };
+			this.renderTagConflictHint();
+			this.renderSummary();
+			return;
+		}
+		const r = await this.adapter.getReleaseByTag(tag).catch(() => ({ ok: false, status: 0 }));
+		if (this.closed || this.tag !== tag) return;
+		if (r.ok && r.json && r.json.id != null) {
+			this.remoteTagState = { exists: true, release: r.json };
+			if (r.json.draft && !(this.draft && this.draft.release && this.draft.release.id === r.json.id)) {
+				// 远端有草稿但本地没记录（如插件重装）：同样提供续传
+				this.draft = { tag, release: r.json };
+				this.uploadedNames = this.adapter.assetsOf(r.json).map((a) => a.name);
+				this.renderChecks();
+				this.renderFiles();
+			}
+		} else {
+			this.remoteTagState = { exists: true, release: null };
+		}
+		this.tagHintEl.empty();
+		this.renderTagConflictHint();
+		this.renderSummary();
+	}
+
+	renderTagConflictHint() {
+		const st = this.remoteTagState;
+		if (!st.exists) return;
+		if (st.checking) {
+			this.tagHintEl.createDiv({ cls: 'sm-rel-muted', text: '远端已有此 tag，正在检查是否已有 Release…' });
+			return;
+		}
+		if (st.unknown) {
+			this.tagHintEl.createDiv({
+				cls: 'sm-rel-warn',
+				text: '远端已有此 tag；平台未连接，无法核对是否已有 Release。发布前请先在「平台连接」完成测试。',
+			});
+			return;
+		}
+		if (!st.release) {
+			this.tagHintEl.createDiv({
+				cls: 'sm-rel-muted',
+				text: '复用远端已有 tag（尚无 Release）。将直接在这个 tag 上建 Release，不覆盖任何内容。',
+			});
+		} else if (st.release.draft) {
+			this.tagHintEl.createDiv({
+				cls: 'sm-rel-muted',
+				text: `远端已有此 tag 的草稿 Release（${this.adapter.assetsOf(st.release).length} 个附件）。发布时将续用这个草稿，已传附件不重复上传。`,
+			});
+		} else {
+			this.tagHintEl.createDiv({
+				cls: 'sm-rel-warn',
+				text: '远端已有此 tag 的正式/预发布 Release，不会覆盖。请换一个版本号，或在「管理」里编辑现有 Release。',
+			});
+		}
+	}
+
+	/* ---- 渲染 ---- */
+
+	renderShell() {
+		this.contentEl.empty();
+		this.checksBox = this.contentEl.createDiv({ cls: 'sm-rel-checks' });
+		this.bannerBox = this.contentEl.createDiv({ cls: 'sm-rel-banner', attr: { hidden: 'hidden' } });
+		this.formBox = this.contentEl.createDiv({ cls: 'sm-rel-form' });
+		this.btnRow = this.contentEl.createDiv({ cls: 'sm-modal-btns sm-rel-btnrow' });
+		this.progBox = this.contentEl.createDiv({ cls: 'sm-rel-progress', attr: { hidden: 'hidden' } });
+		this.resultBox = this.contentEl.createDiv({ cls: 'sm-rel-result', attr: { hidden: 'hidden' } });
+		this.btnRow.createEl('button', { text: '取消' }).onclick = () => this.close();
+		this.publishBtn = this.btnRow.createEl('button', { text: '发布', cls: 'mod-cta' });
+		this.publishBtn.onclick = () => this.publish();
+	}
+
+	renderChecks() {
+		if (!this.checksBox || this.closed) return;
+		const box = this.checksBox;
+		box.empty();
+		const row = (label, value, cls, actions) => {
+			const r = box.createDiv({ cls: 'sm-rel-checkrow ' + (cls || '') });
+			r.createSpan({ cls: 'sm-rel-checklabel', text: label });
+			r.createSpan({ cls: 'sm-rel-checkvalue', text: value });
+			if (actions) {
+				const a = r.createDiv({ cls: 'sm-rel-checkacts' });
+				for (const [text, fn] of actions) a.createEl('button', { text }).onclick = fn;
+			}
+			return r;
+		};
+		const st = this.state;
+		row('分支与提交', `${st.branch} @ ${shortSha(st.sha)}`, 'is-ok');
+		row(
+			'未提交改动',
+			st.dirty > 0 ? `${st.dirty} 条` : '0',
+			st.dirty > 0 ? 'is-warn' : 'is-ok',
+			st.dirty > 0 ? [['去提交', () => { this.close(); this.view.act(this.row, 'commit'); }]] : null
+		);
+		const unpushedLabel = st.unpushed > 0 ? `${st.unpushed} 个未推送` : st.unpushedNote || '已推送';
+		row(
+			'未推送提交',
+			unpushedLabel,
+			st.unpushed > 0 || st.unpushedNote ? 'is-warn' : 'is-ok',
+			st.unpushed > 0 || st.unpushedNote ? [['先推送', () => { this.close(); this.view.act(this.row, 'push'); }]] : null
+		);
+		this.renderConnRow(row);
+		// 草稿续传横幅
+		if (this.draft) {
+			this.bannerBox.hidden = false;
+			this.bannerBox.empty();
+			this.bannerBox.createSpan({
+				text: `检测到未完成的发版草稿：${this.draft.tag}（远端已有 ${this.uploadedNames.length} 个附件）。继续发布将续用该草稿，已传附件按名跳过。`,
+			});
+			const acts = this.bannerBox.createDiv({ cls: 'sm-rel-checkacts' });
+			acts.createEl('button', {
+				text: `设为当前版本 ${this.draft.tag}`,
+				cls: 'mod-cta',
+			}).onclick = () => {
+				this.tag = this.draft.tag;
+				if (this.tagInput) this.tagInput.value = this.tag;
+				this.updateTagDerived();
+			};
+			acts.createEl('button', {
+				text: '丢弃记录',
+				attr: { title: '只清除本地续传记录；草稿 Release 仍留在远端，可在「管理」里删除' },
+			}).onclick = async () => {
+				if (this.r.history[this.row.path]) delete this.r.history[this.row.path].draft;
+				this.plugin.saveSettings();
+				this.draft = null;
+				this.uploadedNames = [];
+				this.bannerBox.hidden = true;
+				this.updateTagDerived();
+			};
+		} else if (this.bannerBox) {
+			this.bannerBox.hidden = true;
+		}
+	}
+
+	renderConnRow(row) {
+		if (this.connState === 'noTarget') {
+			row('平台连接', '未配置远端或仅本机来源，无法发版。', 'is-warn', [
+				['配置远端', () => { this.close(); this.view.wizard('remote', this.row.path); }],
+			]);
+			return;
+		}
+		if (this.connState === 'pending') {
+			row('平台连接', this.connText || '正在测试连接…', '');
+			return;
+		}
+		if (this.connState === 'ok') {
+			row('平台连接', this.connText, 'is-ok', [['重新测试', () => this.testConnection()]]);
+			return;
+		}
+		if (this.connState === 'fail') {
+			const r = row('平台连接', this.connText, 'is-warn', [['重试', () => this.testConnection()]]);
+			// SSH 远端无法推导 Gitea 网页端口/子路径，或子路径部署推导错误时，在此修正站点根
+			if (this.target && this.target.kind === 'gitea') {
+				const area = r.createDiv({ cls: 'sm-rel-token' });
+				area.createSpan({ cls: 'sm-rel-muted', text: 'Gitea 站点根（SSH 远端或子路径部署时修正）' });
+				const siteInput = area.createEl('input', {
+					type: 'text',
+					attr: { placeholder: 'https://git.example.org:3000/git', autocomplete: 'off' },
+				});
+				siteInput.value = this.target.siteRoot || '';
+				area.createEl('button', { text: '应用并测试', cls: 'mod-cta' }).onclick = async () => {
+					const v = siteInput.value.trim().replace(/\/+$/, '');
+					if (!/^https?:\/\/.+/.test(v)) {
+						new Notice('请填写 http(s):// 开头的 Gitea 站点根地址（含端口与子路径）。');
+						return;
+					}
+					this.r.giteaSites[this.target.host] = v;
+					this.plugin.saveSettings();
+					this.target = parseReleaseTarget(this.state.remoteUrl, this.r.giteaSites);
+					this.adapter = makeAdapter(this.target, this.adapter ? this.adapter.token : this.plugin.resolveGiteaToken());
+					await this.testConnection();
+				};
+			}
+		}
+		if (this.connState === 'noToken') {
+			const r = row('平台连接', this.connText, 'is-warn');
+			const area = r.createDiv({ cls: 'sm-rel-token' });
+			area.createEl('button', { text: '打开设置' }).onclick = () => {
+				this.close();
+				this.app.setting.open();
+				this.app.setting.openTabById(this.plugin.manifest.id);
+			};
+			const input = area.createEl('input', { type: 'password', attr: { placeholder: '粘贴访问令牌（仅本次会话）', autocomplete: 'off' } });
+			const remember = area.createEl('label', { cls: 'sm-rel-remember' });
+			const cb = remember.createEl('input', { type: 'checkbox' });
+			remember.createSpan({ text: canEncryptSecret() ? '记住（系统密钥加密）' : '记住（本机不支持加密，将只保存在本次会话）' });
+			area.createEl('button', { text: '保存并测试', cls: 'mod-cta' }).onclick = async () => {
+				const v = input.value.trim();
+				if (!v) {
+					new Notice('请先粘贴令牌。');
+					return;
+				}
+				const kind = this.target.kind;
+				let stored = false;
+				if (cb.checked && canEncryptSecret()) {
+					const enc = encryptSecret(v);
+					if (enc) {
+						if (kind === 'github') this.r.githubTokenEnc = enc;
+						else this.r.giteaTokenEnc = enc;
+						this.plugin.saveSettings();
+						stored = true;
+					}
+				}
+				this.plugin.setSessionToken(kind, v);
+				this.adapter = makeAdapter(this.target, v);
+				new Notice(stored ? '令牌已加密保存。' : canEncryptSecret() ? '令牌只在本次会话有效。' : '本机不支持加密存储，令牌只在本次会话有效。');
+				await this.testConnection();
+			};
+		}
+	}
+
+	renderVersion() {
+		const sec = this.formBox.createDiv({ cls: 'sm-rel-sec' });
+		sec.createDiv({ cls: 'sm-rel-sectitle', text: '版本（tag）' });
+		const line = sec.createDiv({ cls: 'sm-rel-inline' });
+		line.createSpan({ cls: 'sm-rel-lab', text: '版本' });
+		this.tagInput = line.createEl('input', {
+			type: 'text',
+			attr: { placeholder: 'v0.4.3 / thesis-20260101-1200 …', autocomplete: 'off', list: 'sm-rel-taglist' },
+		});
+		const dl = line.createEl('datalist', { attr: { id: 'sm-rel-taglist' } });
+		this.tagDatalist = dl;
+		this.fillTagSuggestions();
+		if (this.draft) this.tagInput.value = this.draft.tag;
+		else {
+			const sug = suggestVersions([...this.tagInfo.remote, ...this.tagInfo.local.keys()], new Date(), this.r.versionPref);
+			if (sug.suggestions.length) this.tagInput.value = sug.suggestions[0].value;
+		}
+		this.tagInput.addEventListener('input', () => {
+			if (this._tagTimer) clearTimeout(this._tagTimer);
+			this._tagTimer = setTimeout(() => {
+				if (!this.closed) this.updateTagDerived();
+			}, 300);
+		});
+		this.tagHintEl = sec.createDiv({ cls: 'sm-rel-hints' });
+		const noteLine = sec.createDiv({ cls: 'sm-rel-inline' });
+		noteLine.createSpan({ cls: 'sm-rel-lab', text: '附注信息' });
+		this.noteInput = noteLine.createEl('input', {
+			type: 'text',
+			attr: { placeholder: '可选。填写则建附注 tag，内容默认带入标题', autocomplete: 'off' },
+		});
+		this.tag = this.tagInput.value;
+	}
+
+	fillTagSuggestions() {
+		const dl = this.tagDatalist;
+		if (!dl) return;
+		dl.empty();
+		const sug = suggestVersions([...this.tagInfo.remote, ...this.tagInfo.local.keys()], new Date(), this.r.versionPref);
+		for (const s of sug.suggestions) dl.createEl('option', { value: s.value, text: s.label + ' 建议' });
+		const tags = [...this.tagInfo.remote, ...this.tagInfo.local.keys()].sort().slice(-40);
+		for (const t of tags) dl.createEl('option', { value: t, text: '已有' });
+	}
+
+	renderNotes() {
+		const sec = this.formBox.createDiv({ cls: 'sm-rel-sec' });
+		sec.createDiv({ cls: 'sm-rel-sectitle', text: '标题与说明' });
+		const tline = sec.createDiv({ cls: 'sm-rel-inline' });
+		tline.createSpan({ cls: 'sm-rel-lab', text: '标题' });
+		this.titleInput = tline.createEl('input', {
+			type: 'text',
+			attr: { placeholder: '默认等于版本号，可改成「版本号 + 一句话主题」', autocomplete: 'off' },
+		});
+		this.titleInput.value = this.tag;
+		this.titleInput.addEventListener('input', () => {
+			this.titleTouched = true;
+		});
+		sec.createDiv({ cls: 'sm-rel-lab', text: '说明（Markdown）' });
+		this.bodyInput = sec.createEl('textarea', { cls: 'sm-rel-body' });
+		this.bodyInput.placeholder = '这一版改了什么…（Ctrl/⌘ + Enter 发布）';
+		this.bodyInput.rows = 7;
+		const initial = (this.history && this.r.notesTemplate) || this.r.notesTemplate || '';
+		if (this.draft && this.draft.release && this.draft.release.body) this.bodyInput.value = this.draft.release.body;
+		else if (initial) this.bodyInput.value = initial;
+		this.bodyInput.addEventListener('input', () => {
+			this.bodyTouched = true;
+		});
+		this.bodyInput.addEventListener('keydown', (evt) => {
+			if ((evt.ctrlKey || evt.metaKey) && evt.key === 'Enter') {
+				evt.preventDefault();
+				this.publish();
+			}
+		});
+		const acts = sec.createDiv({ cls: 'sm-rel-noteacts' });
+		acts.createEl('button', { text: '插入提交列表' }).onclick = () => this.insertCommitList();
+		acts.createEl('button', { text: '载入上一版说明' }).onclick = () => this.loadLastBody();
+		acts.createEl('button', { text: '预览' }).onclick = (evt) => this.togglePreview(evt, sec);
+		this.previewEl = sec.createDiv({ cls: 'sm-rel-preview', attr: { hidden: 'hidden' } });
+	}
+
+	async insertCommitList() {
+		const c = classifyTags([...this.tagInfo.remote, ...this.tagInfo.local.keys()]);
+		const oldTag =
+			(this.history && this.history.lastTag) ||
+			this.prevAssets?.tag ||
+			(c.semver.length ? c.semver[c.semver.length - 1].tag : c.dates.length ? c.dates[c.dates.length - 1].tag : '');
+		const lines = await this.rg.commitsSince(oldTag || '');
+		if (!lines.length) {
+			new Notice('没有取到提交记录。');
+			return;
+		}
+		const head = oldTag ? `### 自 ${oldTag} 以来的提交` : '### 最近提交';
+		let text = `\n\n${head}\n` + lines.map((l) => '- ' + l).join('\n');
+		if (oldTag && this.adapter) text += `\n\n对比：${this.adapter.compareUrl(oldTag, this.tag || 'HEAD')}`;
+		this.bodyInput.value = (this.bodyInput.value || '') + text;
+		this.bodyTouched = true;
+	}
+
+	async loadLastBody() {
+		const lastTag = this.history && this.history.lastTag;
+		if (!lastTag || !this.adapter) {
+			new Notice('没有可载入的上一版说明（本地无记录或未连接）。');
+			return;
+		}
+		const r = await this.adapter.getReleaseByTag(lastTag).catch(() => ({ ok: false }));
+		if (!r.ok || !r.json) {
+			new Notice(`取回 ${lastTag} 的说明失败：` + (r.err ? this.adapter.redact(r.err).slice(0, 200) : '远端没有这个 Release'));
+			return;
+		}
+		this.bodyInput.value = r.json.body || '';
+		this.bodyTouched = true;
+		new Notice(`已载入 ${lastTag} 的说明，可以在此基础上修改。`);
+	}
+
+	togglePreview(evt, sec) {
+		if (this.previewEl.hidden) {
+			this.previewEl.empty();
+			const md = this.bodyInput.value || '（空）';
+			try {
+				const maybe = MarkdownRenderer.renderMarkdown(md, this.previewEl, '', this.view);
+				if (maybe && typeof maybe.then === 'function') maybe.catch(() => {});
+			} catch (e) {
+				this.previewEl.createEl('pre', { text: md });
+			}
+			this.previewEl.hidden = false;
+			evt.target.textContent = '收起预览';
+		} else {
+			this.previewEl.hidden = true;
+			evt.target.textContent = '预览';
+		}
+	}
+
+	renderFiles() {
+		if (!this.filesBox) {
+			const sec = this.formBox.createDiv({ cls: 'sm-rel-sec' });
+			sec.createDiv({ cls: 'sm-rel-sectitle', text: '附件（交付物）' });
+			const bar = sec.createDiv({ cls: 'sm-rel-filebar' });
+			this.filterSel = bar.createEl('select', {});
+			for (const [v, t] of [['doc', '文档类'], ['all', '全部文件'], ['other', '其他文件']]) {
+				this.filterSel.createEl('option', { value: v, text: t });
+			}
+			this.filterSel.value = this.filter;
+			this.filterSel.onchange = () => {
+				this.filter = this.filterSel.value;
+				this.renderFiles();
+			};
+			this.searchInput = bar.createEl('input', {
+				type: 'text',
+				attr: { placeholder: '按路径搜索…', autocomplete: 'off' },
+			});
+			this.searchInput.oninput = () => {
+				this.search = this.searchInput.value.trim().toLowerCase();
+				this.renderFiles();
+			};
+			const t1 = bar.createEl('label', { cls: 'sm-rel-remember' });
+			this.renameCb = t1.createEl('input', { type: 'checkbox' });
+			this.renameCb.checked = this.renameOn;
+			t1.createSpan({ text: '上传名统一带版本号', attr: { title: '上传名改为 <名称>-<tag>.<扩展名>' } });
+			this.renameCb.onchange = () => {
+				this.renameOn = this.renameCb.checked;
+				this.renderFiles();
+				this.renderSummary();
+			};
+			const t2 = bar.createEl('label', { cls: 'sm-rel-remember' });
+			this.shaCb = t2.createEl('input', { type: 'checkbox' });
+			t2.createSpan({ text: '生成 .sha256 附件', attr: { title: '生成 <名称>-checksums-<tag>.sha256 一并上传' } });
+			this.shaCb.onchange = () => {
+				this.wantSha = this.shaCb.checked;
+				this.renderSummary();
+			};
+			this.filesHint = sec.createDiv({ cls: 'sm-rel-hints' });
+			this.filesBox = sec.createDiv({ cls: 'sm-file-list' });
+		} else {
+			this.filesBox.empty();
+			this.filesHint.empty();
+		}
+		const hint = this.filesHint;
+		if (this.excludedCount > 0) {
+			hint.createDiv({
+				cls: 'sm-rel-muted',
+				text: `已按默认规则隐藏 ${this.excludedCount} 个文件（Word 临时文件、导出中间文件等，可在设置里修改规则）。`,
+			});
+		}
+		if (this.goneCount > 0) {
+			hint.createDiv({ cls: 'sm-rel-muted', text: `已跳过 ${this.goneCount} 个工作区中已删除的路径（如已暂存删除）。` });
+		}
+		if (this.draft && this.uploadedNames.length) {
+			hint.createDiv({ cls: 'sm-rel-muted', text: `续传：远端已有 ${this.uploadedNames.length} 个附件，同名上传将自动跳过。` });
+		}
+		const oversize = this.maxSizeBytes ? this.maxSizeBytes : 0;
+		// 上传名重复检测要先于渲染（同名附件只允许勾选一个）
+		const nameCount = new Map();
+		for (const f of this.files.filter((x) => !x.excluded && this.effectiveChecked(x))) {
+			const n = this.computeUploadName(f);
+			nameCount.set(n, (nameCount.get(n) || 0) + 1);
+		}
+		this.uploadNameDupSet = new Set([...nameCount.entries()].filter(([, c]) => c > 1).map(([n]) => n));
+		let shown = 0;
+		const list = this.files
+			.filter((f) => !f.excluded)
+			.filter((f) => {
+				if (this.search && !f.path.toLowerCase().includes(this.search)) return false;
+				if (this.filter === 'doc') return f.doc;
+				if (this.filter === 'other') return !f.doc;
+				return true;
+			})
+			.sort((a, b) => (b.doc - a.doc) || (b.mtime - a.mtime) || a.path.localeCompare(b.path));
+		for (const f of list) {
+			if (shown >= 400) break;
+			shown++;
+			const upload = this.computeUploadName(f);
+			const dup = this.uploadNameDupSet && this.uploadNameDupSet.has(upload);
+			const over = oversize > 0 && f.size > oversize;
+			const rowEl = this.filesBox.createDiv({ cls: 'sm-file-row' + (over ? ' is-excess' : '') });
+			const cb = rowEl.createEl('input', { type: 'checkbox' });
+			cb.checked = this.effectiveChecked(f) && !dup;
+			cb.disabled = over || dup || f.uploaded;
+			cb.onchange = () => {
+				this.manual.set(f.path, cb.checked);
+				// 勾选变化会改变上传名重复集（同 basename 不同目录），重渲染列表让冲突项即时可见
+				this.renderFiles();
+				this.renderSummary();
+			};
+			const nameEl = rowEl.createSpan({ cls: 'sm-file-name', text: f.path, attr: { title: f.path } });
+			if (upload !== f.path.split('/').pop()) {
+				rowEl.createSpan({ cls: 'sm-file-uploadname', text: '→ ' + upload, attr: { title: '上传名' } });
+			}
+			rowEl.createSpan({ cls: 'sm-file-meta', text: humanSize(f.size) });
+			rowEl.createSpan({ cls: 'sm-file-meta', text: new Date(f.mtime).toISOString().slice(0, 10) });
+			const stLabel = STATUS_LABELS[f.status] || '';
+			if (stLabel) rowEl.createSpan({ cls: 'sm-chip sm-file-status is-' + f.status, text: stLabel });
+			if (f.uploaded) rowEl.createSpan({ cls: 'sm-chip is-ok', text: '已传' });
+			if (over) rowEl.createSpan({ cls: 'sm-chip is-dirty', text: `超过上限 ${humanSize(oversize)}` });
+			if (dup) rowEl.createSpan({ cls: 'sm-chip is-dirty', text: '上传名重复' });
+		}
+		if (list.length > 400) {
+			hint.createDiv({ cls: 'sm-rel-muted', text: `只显示前 400 个，共 ${list.length} 个；请用搜索或筛选缩小范围。` });
+		}
+		if (!list.length) hint.createDiv({ cls: 'sm-rel-muted', text: '没有匹配的文件。' });
+	}
+
+	renderMode() {
+		const sec = this.formBox.createDiv({ cls: 'sm-rel-sec' });
+		sec.createDiv({ cls: 'sm-rel-sectitle', text: '发布方式' });
+		const bar = sec.createDiv({ cls: 'sm-rel-modebar' });
+		this.modeInputs = [];
+		for (const [v, label] of Object.entries(RELEASE_MODES)) {
+			const lab = bar.createEl('label', { cls: 'sm-rel-mode' });
+			const rb = lab.createEl('input', { type: 'radio', attr: { name: 'sm-rel-mode' } });
+			rb.checked = this.mode === v;
+			rb.onchange = () => {
+				if (rb.checked) {
+					this.mode = v;
+					this.renderSummary();
+				}
+			};
+			lab.createSpan({ text: label });
+			this.modeInputs.push(rb);
+		}
+	}
+
+	renderSummary() {
+		if (!this.summaryBox || this.busy) return;
+		const box = this.summaryBox;
+		box.empty();
+		const rows = this.checkedRows();
+		const totalBytes = rows.reduce((s, f) => s + (f.size || 0), 0);
+		const st = this.remoteTagState;
+		const tagLine = !this.tag
+			? 'Tag：请输入版本号'
+			: st.exists && st.release && !st.release.draft
+				? `Tag：${this.tag}（远端已有正式 Release，不能覆盖）`
+				: st.exists
+					? `Tag：复用远端已有 ${this.tag}`
+					: `Tag：新建，打在 ${this.state.branch} @ ${shortSha(this.state.sha)}${this.noteInput && this.noteInput.value.trim() ? '（附注）' : ''}`;
+		box.createDiv({ text: tagLine });
+		box.createDiv({
+			text: `Release：新建草稿，上传 ${rows.length} 个附件（共 ${humanSize(totalBytes)}），完成后转为「${RELEASE_MODES[this.mode]}」`,
+		});
+		const mds = rows.filter((f) => fileExt(f.path) === 'md');
+		if (mds.length === 1) box.createDiv({ cls: 'sm-rel-muted', text: `说明开头将写入 md-sha256 行（源稿：${mds[0].path.split('/').pop()}）` });
+		if (this.wantSha && rows.length) {
+			box.createDiv({ cls: 'sm-rel-muted', text: `将生成 ${checksumsFileName(shortName(this.row.path), this.tag || '<tag>')} 附件` });
+		}
+		const warns = [];
+		if (this.state && this.state.dirty > 0) warns.push(`子仓库有 ${this.state.dirty} 条未提交改动（交付物尚未提交也只提示，不阻止发版）`);
+		if (mds.some((f) => f.status === 'modified' || f.status === 'untracked' || f.status === 'staged'))
+			warns.push('选中的 md 源稿有未提交改动：附件内容可能与 tag 指向的提交对不上');
+		if (this.connState !== 'ok') warns.push('平台未连接，发布前需先连上');
+		if (!rows.length && !this.draft) warns.push('没有勾选任何附件（可以只发 Release，不传附件）');
+		const dupCount = this.uploadNameDupSet ? this.uploadNameDupSet.size : 0;
+		if (dupCount) warns.push(`${dupCount} 个上传名重复，重复项不会上传，请调整文件名或关闭改名`);
+		const nonAscii = rows.filter((f) => /[^\x00-\x7f]/.test(this.computeUploadName(f)));
+		if (nonAscii.length) warns.push(`${nonAscii.length} 个附件上传名含非 ASCII 字符（平台支持，但个别客户端下载可能不便）`);
+		for (const w of warns) box.createDiv({ cls: 'sm-rel-warn', text: '⚠ ' + w });
+		this.publishBtn.disabled =
+			this.busy ||
+			!this.tag ||
+			this.connState !== 'ok' ||
+			(st.exists && st.release && !st.release.draft);
+	}
+
+	/* ---- 发布执行 ---- */
+
+	setProgress(text) {
+		if (this.progStatus) this.progStatus.setText(text);
+	}
+
+	async publish() {
+		if (this.busy || this.closed) return;
+		const tag = (this.tagInput && this.tagInput.value.trim()) || '';
+		try {
+			validateTagName(tag);
+		} catch (e) {
+			new Notice(e.message);
+			return;
+		}
+		this.tag = tag;
+		if (this.connState !== 'ok' || !this.adapter) {
+			new Notice('平台未连接：请先在顶部「平台连接」里配置令牌并测试。');
+			return;
+		}
+		if (this.remoteTagState.exists && this.remoteTagState.release && !this.remoteTagState.release.draft) {
+			new Notice('远端已有此 tag 的正式 Release，不能覆盖。请换一个版本号。');
+			return;
+		}
+		this.busy = true;
+		this.publishBtn.disabled = true;
+		this.formBox.addClass('is-busy');
+		this.progBox.hidden = false;
+		this.progBox.empty();
+		this.resultBox.hidden = true;
+		this.progStatus = this.progBox.createDiv({ cls: 'sm-rel-progstatus', text: '准备发布…' });
+		const steps = this.progBox.createDiv({ cls: 'sm-rel-progsteps' });
+		const stepRow = (label) => {
+			const r = steps.createDiv({ cls: 'sm-rel-step', text: '· ' + label });
+			return (text, cls) => {
+				r.setText(label + '：' + text);
+				if (cls) r.addClass(cls);
+			};
+		};
+		let release = null; // 跨重试保留：同一次会话内点「重试」必须复用已建的草稿，保证幂等
+		try {
+			// 1) tag：远端已有则复用，否则本地建 + 推送（走 git 凭据，本地远端一致）
+			const reuseTag = this.tagInfo.remote.has(tag) || (this.remoteTagState.exists && this.remoteTagState.release);
+			let tagDone;
+			if (reuseTag) {
+				tagDone = stepRow('创建 tag');
+				tagDone(`复用远端已有 ${tag}`, 'is-ok');
+			} else {
+				tagDone = stepRow('创建 tag');
+				tagDone('正在本地创建…');
+				const note = this.noteInput ? this.noteInput.value.trim() : '';
+				await this.rg.createTag(tag, note, this.state.sha);
+				tagDone('正在推送…');
+				await this.rg.pushTag(this.state.remoteName, tag);
+				tagDone(`已推送 ${tag}`, 'is-ok');
+			}
+
+			// 2) 建（或续用）草稿 Release（续传横幅 / 重试残留 / 本次新建，三路归一）
+			if (!release && this.draft && this.draft.release && this.draft.tag === tag) release = this.draft.release;
+			if (!release && this._pendingRelease && this._pendingTag === tag) release = this._pendingRelease;
+			if (release) {
+				const rDone = stepRow('草稿 Release');
+				rDone('续用已有草稿', 'is-ok');
+			} else {
+				const rDone = stepRow('草稿 Release');
+				rDone('正在创建…');
+				const title = (this.titleInput && this.titleInput.value.trim()) || tag;
+				const created = await this.adapter.createRelease({ tag, sha: this.state.sha, title, body: this.bodyInput.value || '' });
+				if (!created.ok || !created.json || created.json.id == null)
+					throw new Error('创建 Release 失败：' + this.adapter.errText(created, 'HTTP ' + created.status));
+				release = created.json;
+				rDone('已创建草稿', 'is-ok');
+			}
+			this._pendingRelease = release;
+			this._pendingTag = tag;
+
+			// 3) 逐个上传附件（顺序上传，带进度；同名已传的跳过）
+			const rows = this.checkedRows();
+			const upBox = this.progBox.createDiv({ cls: 'sm-rel-uprows' });
+			const uploaded = [];
+			const hashes = new Map(); // path -> sha256（md 行与 .sha256 共用；GitHub 校验也用它）
+			const computeHash = async (f) => {
+				if (hashes.has(f.path)) return hashes.get(f.path);
+				const h = await sha256File(path.join(this.abs, f.path));
+				hashes.set(f.path, h);
+				f.hash = h;
+				return h;
+			};
+			let mdLine = '';
+			for (let i = 0; i < rows.length; i++) {
+				const f = rows[i];
+				const upload = this.computeUploadName(f);
+				const rowEl = upBox.createDiv({ cls: 'sm-rel-uprow' });
+				const barWrap = rowEl.createDiv({ cls: 'bar' });
+				const barFill = barWrap.createEl('i');
+				const label = rowEl.createSpan({ cls: 'sm-rel-uplabel', text: `${upload}（${i + 1}/${rows.length}）` });
+				if (this.uploadedNames.includes(upload)) {
+					barFill.style.width = '100%';
+					label.setText(`${upload}：远端已存在，跳过`);
+					uploaded.push({ f, upload });
+					continue;
+				}
+				label.setText(`${upload}（${i + 1}/${rows.length}）：准备…`);
+				// 上传前重取文件大小：扫描后文件可能被导出流程改写，Content-Length 必须与实际一致
+				const localPath = path.join(this.abs, f.path);
+				const stNow = await fs.promises.stat(localPath).catch(() => null);
+				if (!stNow) throw new Error(`文件已不存在，无法上传：${f.path}`);
+				f.size = stNow.size;
+				const onProgress = (w, total) => {
+					const pct = total > 0 ? Math.floor((w / total) * 100) : 0;
+					barFill.style.width = pct + '%';
+					label.setText(`${upload}（${i + 1}/${rows.length}）：${pct}% · ${humanSize(w)}`);
+				};
+				this.setProgress(`上传中 ${i + 1}/${rows.length}：${upload}`);
+				const res = await this.adapter.uploadAsset(release, localPath, upload, f.size, onProgress);
+				if (!res.ok) {
+					barWrap.addClass('is-fail');
+					label.setText(`${upload}：上传失败 ${res.status || ''} ${this.adapter.redact(res.err || '').slice(0, 200)}`);
+					throw new Error(`第 ${i + 1} 个附件（${upload}）上传失败，已上传 ${uploaded.length} 个。Release 停留在草稿，可重新发版续传。`);
+				}
+				barFill.style.width = '100%';
+				label.setText(`${upload}：已上传（${humanSize(f.size)}）`);
+				uploaded.push({ f, upload });
+				this.uploadedNames.push(upload);
+				// md 源稿的校验和写进说明开头（与 thesis-release 的约定一致）
+				if (fileExt(f.path) === 'md') {
+					const h = await computeHash(f);
+					mdLine += `md-sha256: ${h}\n`;
+				}
+			}
+
+			// 4) 可选 .sha256 汇总附件
+			if (this.wantSha && uploaded.length) {
+				const sDone = stepRow('.sha256 校验文件');
+				sDone('正在计算校验和…');
+				for (const u of uploaded) await computeHash(u.f);
+				const text = buildChecksumsText(uploaded.map((u) => ({ uploadName: u.upload, sha256: hashes.get(u.f.path) })));
+				const tmp = path.join(require('os').tmpdir(), `sm-checksums-${crypto.randomBytes(6).toString('hex')}.sha256`);
+				fs.writeFileSync(tmp, text, 'utf8');
+				const name = checksumsFileName(shortName(this.row.path), tag);
+				const res = await this.adapter.uploadAsset(release, tmp, name, Buffer.byteLength(text), () => {});
+				fs.rmSync(tmp, { force: true });
+				if (!res.ok) {
+					sDone('上传失败（不影响已传附件）：' + this.adapter.redact(res.err || '').slice(0, 150), 'is-warn');
+				} else {
+					sDone(`已上传 ${name}`, 'is-ok');
+				}
+			}
+
+			// 5) 定稿：草稿 -> 所选发布方式；说明补 md-sha256 行
+			const fDone = stepRow('发布');
+			fDone('正在更新 Release…');
+			const bodyRaw = this.bodyInput.value || '';
+			const finalBody = mdLine ? mdLine + bodyRaw : bodyRaw;
+			const title = (this.titleInput && this.titleInput.value.trim()) || tag;
+			const patched = await this.adapter.patchRelease(release.id, {
+				name: title,
+				body: finalBody,
+				draft: this.mode === 'draft',
+				prerelease: this.mode === 'pre',
+			});
+			if (!patched.ok) throw new Error('切换发布状态失败：' + this.adapter.errText(patched, 'HTTP ' + patched.status));
+
+			// 6) 核对：重取 Release，比对附件大小（GitHub 元数据带 sha256 时一并比对）
+			const verify = await this.adapter.getReleaseByTag(tag).catch(() => ({ ok: false }));
+			const warnings = [];
+			if (verify.ok && verify.json) {
+				const remoteAssets = this.adapter.assetsOf(verify.json);
+				for (const u of uploaded) {
+					const ra = remoteAssets.find((a) => a.name === u.upload);
+					if (!ra) {
+						warnings.push(`附件缺失：${u.upload}`);
+						continue;
+					}
+					if (Number(ra.size) !== Number(u.f.size)) warnings.push(`大小不一致：${u.upload}（本地 ${u.f.size}，远端 ${ra.size}）`);
+					const digest = this.adapter.assetDigest(ra);
+					if (digest && hashes.has(u.f.path) && digest !== hashes.get(u.f.path)) warnings.push(`sha256 不一致：${u.upload}`);
+				}
+			} else {
+				warnings.push('暂时无法重取 Release 核对附件，请稍后在网页上确认。');
+			}
+
+			// 7) 记录历史（上一版清单 + 最新版本徽标），清除续传草稿
+			const files = uploaded.map((u) => ({ local: u.f.path, upload: u.upload }));
+			const rec = {
+				lastTag: tag,
+				lastFiles: files,
+				lastBody: finalBody,
+			};
+			if (this.mode !== 'draft') {
+				rec.latest = {
+					tag,
+					name: title,
+					url: this.adapter.releaseUrl(verify.ok ? verify.json : release),
+					prerelease: this.mode === 'pre',
+					date: new Date().toISOString().slice(0, 10),
+				};
+			}
+			this.r.history[this.row.path] = Object.assign({}, this.r.history[this.row.path], rec);
+			delete this.r.history[this.row.path].draft;
+			await this.plugin.saveSettings();
+			this._pendingRelease = null;
+			this._pendingTag = '';
+			if (this.view) this.view.render();
+
+			// 8) 结果块（与 thesis-release 的回报格式一致）
+			this.progStatus.setText('发版完成' + (warnings.length ? `（${warnings.length} 条核对提醒）` : ''));
+			this.resultBox.hidden = false;
+			this.resultBox.empty();
+			const lines = [`Tag：${tag}`, `Release 页面：${this.adapter.releaseUrl(verify.ok ? verify.json : release)}`];
+			if (this.mode === 'pre') lines.push('预发布：是');
+			if (uploaded.length) {
+				lines.push('附件下载：');
+				for (const u of uploaded) {
+					const ra = verify.ok ? this.adapter.assetsOf(verify.json).find((a) => a.name === u.upload) : null;
+					const url = (ra && (ra.browser_download_url || ra.direct_url)) || this.adapter.releaseUrl(verify.ok ? verify.json : release);
+					lines.push(`- ${fileExt(u.upload) || 'file'}（${resultSize(u.f.size)}）：${url}`);
+				}
+			}
+			for (const w of warnings) lines.push('注意：' + w);
+			const pre = this.resultBox.createEl('pre', { text: lines.join('\n') });
+			pre.setAttribute('role', 'text');
+			const acts = this.resultBox.createDiv({ cls: 'sm-modal-btns' });
+			acts.createEl('button', { text: '复制结果', cls: 'mod-cta' }).onclick = async () => {
+				try {
+					await navigator.clipboard.writeText(lines.join('\n'));
+					new Notice('已复制发版结果。');
+				} catch (e) {
+					new Notice('复制失败，请手动选择文本复制。');
+				}
+			};
+			acts.createEl('button', { text: '打开 Release 页面' }).onclick = () => {
+				const url = this.adapter.releaseUrl(verify.ok ? verify.json : release);
+				if (url) openInBrowser(url);
+			};
+			this.setProgress('完成');
+		} catch (e) {
+			// 失败：Release 停在草稿，记录续传信息（tag、Release id、已传附件名）；
+			// 已建的草稿对象留在 _pendingRelease / this.draft，本次会话点「重试」直接续用
+			const msg = String((e && e.message) || e);
+			if (release) this.draft = { tag: this.tag, release };
+			try {
+				this.r.history[this.row.path] = Object.assign({}, this.r.history[this.row.path], {
+					lastTag: this.tag,
+					lastFiles: this.checkedRows().map((f) => ({ local: f.path, upload: this.computeUploadName(f) })),
+					draft: { tag: this.tag, releaseId: release ? release.id : null, platform: this.target ? this.target.kind : '' },
+				});
+				await this.plugin.saveSettings();
+			} catch (e2) { /* 记录失败不影响错误提示 */ }
+			this.progStatus.setText('发版未完成：' + msg);
+			this.resultBox.hidden = false;
+			this.resultBox.empty();
+			this.resultBox.createDiv({
+				cls: 'sm-report is-alert',
+				text: msg + '\n\nRelease（若已创建）停留在草稿。重新点「发版」并输入同一个版本号即可续传，已上传的附件按名跳过。',
+			});
+			const acts = this.resultBox.createDiv({ cls: 'sm-modal-btns' });
+			acts.createEl('button', { text: '重试', cls: 'mod-cta' }).onclick = () => this.publish();
+			acts.createEl('button', { text: '关闭' }).onclick = () => this.close();
+		} finally {
+			this.busy = false;
+			this.formBox.removeClass('is-busy');
+			if (this.publishBtn) this.publishBtn.disabled = false;
+		}
+	}
+}
+
+/* ---------------- 发版：补传附件 / 编辑 / 管理 ---------------- */
+
+/* 给已有 Release 补传附件（正文发出后补充审稿意见、补充材料等） */
+class AssetAddModal extends Modal {
+	constructor(view, row, adapter, release, onDone) {
+		super(view.app);
+		this.view = view;
+		this.plugin = view.plugin;
+		this.row = row;
+		this.abs = path.join(view.repoRoot || '', row.path);
+		this.git = (args) => this.plugin.git(args, this.abs);
+		this.adapter = adapter;
+		this.release = release;
+		this.onDone = onDone;
+		this.files = [];
+		this.manual = new Map();
+		this.busy = false;
+		this.closed = false;
+	}
+
+	onOpen() {
+		this.modalEl.addClass('sm-release-modal');
+		this.contentEl.addClass('sm-release');
+		this.titleEl.setText(`补传附件 · ${this.release.tag_name || ''}`);
+		this.contentEl.createDiv({ cls: 'sm-empty', text: '正在扫描子仓库文件…' });
+		this.init();
+	}
+
+	onClose() {
+		this.closed = true;
+	}
+
+	async init() {
+		try {
+			const rows = await scanWorkspace(this.abs, this.git);
+			const excludes = parseGlobs(this.plugin.settings.release.excludeGlobs);
+			const existing = new Set(this.adapter.assetsOf(this.release).map((a) => a.name));
+			for (const f of rows) {
+				f.doc = DOC_EXTS.has(fileExt(f.path));
+				f.excluded = isExcludedRel(f.path, excludes);
+				const st = await fs.promises.stat(path.join(this.abs, f.path)).catch(() => null);
+				f.size = st ? st.size : 0;
+				f.mtime = st ? st.mtimeMs : 0;
+				f.uploadName = f.path.split('/').pop();
+				f.dup = existing.has(f.uploadName);
+			}
+			this.files = rows.sort((a, b) => (b.doc - a.doc) || (b.mtime - a.mtime));
+			this.render();
+		} catch (e) {
+			this.contentEl.empty();
+			this.contentEl.createDiv({ cls: 'sm-report is-alert', text: String((e && e.message) || e) });
+		}
+	}
+
+	render() {
+		this.contentEl.empty();
+		this.contentEl.createDiv({ cls: 'sm-rel-muted', text: `该 Release 现有 ${this.adapter.assetsOf(this.release).length} 个附件；同名文件不上传。` });
+		const list = this.contentEl.createDiv({ cls: 'sm-file-list' });
+		const pick = this.files.filter((f) => !f.excluded).slice(0, 300);
+		for (const f of pick) {
+			const rowEl = list.createDiv({ cls: 'sm-file-row' + (f.dup ? ' is-dup' : '') });
+			const cb = rowEl.createEl('input', { type: 'checkbox' });
+			cb.checked = false;
+			cb.disabled = f.dup;
+			cb.onchange = () => this.manual.set(f.path, cb.checked);
+			rowEl.createSpan({ cls: 'sm-file-name', text: f.path, attr: { title: f.path } });
+			rowEl.createSpan({ cls: 'sm-file-meta', text: humanSize(f.size) });
+			if (f.dup) rowEl.createSpan({ cls: 'sm-chip is-ok', text: '已有同名附件' });
+		}
+		this.progEl = this.contentEl.createDiv({ cls: 'sm-rel-progress', attr: { hidden: 'hidden' } });
+		const btns = this.contentEl.createDiv({ cls: 'sm-modal-btns' });
+		btns.createEl('button', { text: '关闭' }).onclick = () => this.close();
+		this.uploadBtn = btns.createEl('button', { text: '上传所选', cls: 'mod-cta' });
+		this.uploadBtn.onclick = () => this.upload();
+	}
+
+	async upload() {
+		if (this.busy) return;
+		const picks = this.files.filter((f) => !f.excluded && this.manual.get(f.path));
+		if (!picks.length) {
+			new Notice('请先勾选要补传的文件。');
+			return;
+		}
+		this.busy = true;
+		this.uploadBtn.disabled = true;
+		this.progEl.hidden = false;
+		this.progEl.empty();
+		const status = this.progEl.createDiv({ cls: 'sm-rel-progstatus', text: '开始上传…' });
+		const rowsBox = this.progEl.createDiv({ cls: 'sm-rel-uprows' });
+		let okCount = 0;
+		for (let i = 0; i < picks.length; i++) {
+			const f = picks[i];
+			const rowEl = rowsBox.createDiv({ cls: 'sm-rel-uprow' });
+			const barFill = rowEl.createDiv({ cls: 'bar' }).createEl('i');
+			const label = rowEl.createSpan({ cls: 'sm-rel-uplabel', text: `${f.uploadName}（${i + 1}/${picks.length}）` });
+			status.setText(`上传中 ${i + 1}/${picks.length}`);
+			const res = await this.adapter.uploadAsset(this.release, path.join(this.abs, f.path), f.uploadName, f.size, (w, total) => {
+				const pct = total > 0 ? Math.floor((w / total) * 100) : 0;
+				barFill.style.width = pct + '%';
+				label.setText(`${f.uploadName}（${i + 1}/${picks.length}）：${pct}%`);
+			});
+			if (res.ok) okCount++;
+			else {
+				barFill.style.width = '100%';
+				rowEl.addClass('is-fail');
+				label.setText(`${f.uploadName}：失败 ${this.adapter.redact(res.err || '')}`);
+			}
+		}
+		status.setText(`完成：${okCount}/${picks.length} 个上传成功。`);
+		this.busy = false;
+		if (okCount) {
+			new Notice(`已补传 ${okCount} 个附件。`);
+			if (this.onDone) this.onDone();
+		}
+		this.uploadBtn.disabled = false;
+	}
+}
+
+/* 编辑已有 Release：标题、说明、正式/预发布标记（草稿提供一键发布） */
+class ReleaseEditModal extends Modal {
+	constructor(view, adapter, release, onDone) {
+		super(view.app);
+		this.view = view;
+		this.adapter = adapter;
+		this.release = release;
+		this.onDone = onDone;
+		this.busy = false;
+	}
+
+	onOpen() {
+		this.contentEl.addClass('sm-commit');
+		this.titleEl.setText(`编辑 Release · ${this.release.tag_name}`);
+		this.contentEl.createEl('p', { text: this.release.draft ? '当前是草稿，发布后对所有人可见。' : '修改标题、说明或预发布标记，保存即生效。' });
+		const tline = this.contentEl.createDiv({ cls: 'sm-rel-inline' });
+		tline.createSpan({ cls: 'sm-rel-lab', text: '标题' });
+		this.titleInput = tline.createEl('input', { type: 'text', attr: { autocomplete: 'off' } });
+		this.titleInput.value = this.release.name || this.release.tag_name || '';
+		this.contentEl.createDiv({ cls: 'sm-rel-lab', text: '说明（Markdown）' });
+		this.bodyInput = this.contentEl.createEl('textarea', { cls: 'sm-rel-body' });
+		this.bodyInput.value = this.release.body || '';
+		this.bodyInput.rows = 9;
+		const modeBar = this.contentEl.createDiv({ cls: 'sm-rel-modebar' });
+		this.modeInputs = [];
+		const modes = this.release.draft ? [['release', '转为正式'], ['pre', '转为预发布'], ['draft', '保持草稿']] : [['release', '正式'], ['pre', '预发布']];
+		for (const [v, label] of modes) {
+			const lab = modeBar.createEl('label', { cls: 'sm-rel-mode' });
+			const rb = lab.createEl('input', { type: 'radio', attr: { name: 'sm-edit-mode' } });
+			rb.checked = (v === 'draft' && this.release.draft) || (!this.release.draft && ((v === 'pre') === !!this.release.prerelease));
+			rb.dataset.mode = v;
+			lab.createSpan({ text: label });
+			this.modeInputs.push(rb);
+		}
+		const btns = this.contentEl.createDiv({ cls: 'sm-modal-btns' });
+		btns.createEl('button', { text: '取消' }).onclick = () => this.close();
+		this.saveBtn = btns.createEl('button', { text: '保存', cls: 'mod-cta' });
+		this.saveBtn.onclick = () => this.save();
+	}
+
+	async save() {
+		if (this.busy) return;
+		const modeEl = this.modeInputs.find((r) => r.checked);
+		const mode = modeEl ? modeEl.dataset.mode : 'release';
+		this.busy = true;
+		this.saveBtn.disabled = true;
+		const payload = {
+			name: this.titleInput.value.trim() || this.release.tag_name,
+			body: this.bodyInput.value,
+			draft: mode === 'draft',
+			prerelease: mode === 'pre',
+		};
+		const r = await this.adapter.patchRelease(this.release.id, payload).catch((e) => ({ ok: false, err: String(e && e.message) }));
+		this.busy = false;
+		this.saveBtn.disabled = false;
+		if (!r.ok) {
+			new Notice('保存失败：' + this.adapter.redact((r && r.err) || 'HTTP ' + (r && r.status)).slice(0, 300), 8000);
+			return;
+		}
+		new Notice('Release 已更新。');
+		this.close();
+		if (this.onDone) this.onDone();
+	}
+}
+
+/* 管理最近 Release：打开页面、补传附件、编辑、删除（tag 可保留） */
+class ReleaseManageModal extends Modal {
+	constructor(view, row) {
+		super(view.app);
+		this.view = view;
+		this.plugin = view.plugin;
+		this.row = row;
+		this.abs = path.join(view.repoRoot || '', row.path);
+		this.adapter = null;
+		this.target = null;
+		this.releases = [];
+		this.closed = false;
+		this.busy = false;
+	}
+
+	onOpen() {
+		this.modalEl.addClass('sm-release-modal');
+		this.contentEl.addClass('sm-release');
+		this.titleEl.setText(`管理 Release · ${shortName(this.row.path)}`);
+		this.statusEl = this.contentEl.createDiv({ cls: 'sm-empty', text: '正在读取远端 Release…' });
+		this.listBox = this.contentEl.createDiv();
+		this.init();
+	}
+
+	onClose() {
+		this.closed = true;
+	}
+
+	async resolveAdapter() {
+		const git = (args) => this.plugin.git(args, this.abs);
+		const rg = new ReleaseGit(git);
+		const st = await rg.state();
+		this.state = st;
+		this.target = parseReleaseTarget(st.remoteUrl, this.plugin.settings.release.giteaSites);
+		if (!this.target) throw new Error('未配置远端或仅本机来源，无法管理 Release。');
+		const token = this.target.kind === 'github' ? await this.plugin.resolveGithubToken() : this.plugin.resolveGiteaToken();
+		if (!token) throw new Error(`未配置${this.target.kind === 'github' ? ' GitHub' : ' Gitea'} 访问令牌，请在插件设置里配置。`);
+		return makeAdapter(this.target, token);
+	}
+
+	async init() {
+		try {
+			this.adapter = await this.resolveAdapter();
+			await this.load();
+		} catch (e) {
+			this.statusEl.setText(String((e && e.message) || e));
+			this.statusEl.addClass('is-alert');
+		}
+	}
+
+	async load() {
+		const r = await this.adapter.listReleases(12).catch((e) => ({ ok: false, err: String(e && e.message) }));
+		if (this.closed) return;
+		if (!r.ok) {
+			this.statusEl.setText('读取失败：' + this.adapter.redact((r && r.err) || 'HTTP ' + (r && r.status)).slice(0, 300));
+			return;
+		}
+		this.releases = r.json || [];
+		this.statusEl.setText(`共取到 ${this.releases.length} 条（草稿与预发布也在其中）`);
+		this.render();
+		this.updateLatestCache();
+	}
+
+	/* 面板徽标缓存：最新 = 第一个非草稿且非预发布的 Release */
+	updateLatestCache() {
+		const rel = this.releases.find((x) => !x.draft && !x.prerelease);
+		const hist = this.plugin.settings.release.history;
+		const cur = hist[this.row.path];
+		if (rel) {
+			hist[this.row.path] = Object.assign({}, cur, {
+				latest: {
+					tag: rel.tag_name,
+					name: rel.name || rel.tag_name,
+					url: this.adapter.releaseUrl(rel),
+					prerelease: false,
+					date: (rel.published_at || rel.created_at || '').slice(0, 10),
+				},
+			});
+		} else if (cur && cur.latest && this.releases.length && !this.releases.some((x) => x.tag_name === cur.latest.tag)) {
+			delete cur.latest;
+		}
+		this.plugin.saveSettings();
+		if (this.view && !this.view.loading) this.view.render();
+	}
+
+	render() {
+		this.listBox.empty();
+		if (!this.releases.length) {
+			this.listBox.createDiv({ cls: 'sm-rel-muted', text: '远端还没有任何 Release。' });
+			return;
+		}
+		for (const rel of this.releases) {
+			const assets = this.adapter.assetsOf(rel);
+			const totalBytes = assets.reduce((s, a) => s + (Number(a.size) || 0), 0);
+			const item = this.listBox.createDiv({ cls: 'sm-rel-item' });
+			const head = item.createDiv({ cls: 'sm-rel-itemhead' });
+			head.createSpan({ cls: 'sm-rel-itemtag', text: rel.tag_name + (rel.draft ? '（草稿）' : rel.prerelease ? '（预发布）' : '') });
+			head.createSpan({ cls: 'sm-rel-itemmeta', text: `${rel.name || ''} · ${assets.length} 附件 ${humanSize(totalBytes)} · ${(rel.published_at || rel.created_at || '').slice(0, 10)}` });
+			const acts = item.createDiv({ cls: 'sm-rel-itemacts' });
+			acts.createEl('button', { text: '打开页面' }).onclick = () => {
+				const url = this.adapter.releaseUrl(rel);
+				if (url) openInBrowser(url);
+			};
+			acts.createEl('button', { text: '补传附件' }).onclick = () => {
+				new AssetAddModal(this.view, this.row, this.adapter, rel, () => this.load()).open();
+			};
+			acts.createEl('button', { text: '编辑说明' }).onclick = () => {
+				new ReleaseEditModal(this.view, this.adapter, rel, () => this.load()).open();
+			};
+			acts.createEl('button', { text: '删除', cls: '' }).onclick = () => this.confirmDelete(rel);
+		}
+	}
+
+	confirmDelete(rel) {
+		const tag = rel.tag_name;
+		const body = [
+			`将删除 Release：${tag}${rel.draft ? '（草稿）' : rel.prerelease ? '（预发布）' : ''}，含 ${this.adapter.assetsOf(rel).length} 个附件。`,
+			'附件删除后不可恢复。下面的输入框里填写 tag 名以确认。',
+		].join('\n');
+		const self = this;
+		const modal = new Modal(this.app);
+		modal.titleEl.setText('删除 Release');
+		modal.contentEl.addClass('sm-commit');
+		modal.contentEl.createEl('p', { text: body, attr: { style: 'white-space:pre-wrap' } });
+		const input = modal.contentEl.createEl('input', { type: 'text', attr: { placeholder: tag, autocomplete: 'off' } });
+		const keepTagLab = modal.contentEl.createEl('label', { cls: 'sm-rel-remember' });
+		const keepCb = keepTagLab.createEl('input', { type: 'checkbox' });
+		keepCb.checked = true;
+		keepTagLab.createSpan({ text: '保留 tag（只删 Release 和附件）' });
+		const btns = modal.contentEl.createDiv({ cls: 'sm-modal-btns' });
+		btns.createEl('button', { text: '取消' }).onclick = () => modal.close();
+		const delBtn = btns.createEl('button', { text: '删除', cls: 'mod-warning' });
+		delBtn.disabled = true;
+		input.addEventListener('input', () => {
+			delBtn.disabled = input.value.trim() !== tag;
+		});
+		delBtn.onclick = async () => {
+			if (self.busy) return;
+			self.busy = true;
+			delBtn.disabled = true;
+			const r = await self.adapter.deleteRelease(rel.id).catch((e) => ({ ok: false, err: String(e && e.message) }));
+			let tagMsg = '';
+			if (r.ok && !keepCb.checked) {
+				const git = (args) => self.plugin.git(args, self.abs);
+				const rg = new ReleaseGit(git);
+				await rg.deleteTagLocal(tag);
+				const remoteOk = await rg.deleteTagRemote(self.state ? self.state.remoteName : 'origin', tag);
+				tagMsg = remoteOk ? '，远端 tag 已一并删除' : '，远端 tag 删除失败（可稍后 git push --delete 处理）';
+			}
+			self.busy = false;
+			modal.close();
+			if (!r.ok) {
+				new Notice('删除失败：' + self.adapter.redact((r && r.err) || '').slice(0, 300), 8000);
+				return;
+			}
+			new Notice(`已删除 Release ${tag}${tagMsg}`);
+			await self.load();
+		};
+		modal.open();
+	}
+}
+
 /* ---------------- 侧边栏视图 ---------------- */
 
 class SubmoduleManagerView extends ItemView {
@@ -1732,6 +3955,21 @@ class SubmoduleManagerView extends ItemView {
 				attr: { title: '子模块 HEAD 与父库 index 记录的提交不一致（通常是子仓库新提交后未回写父库指针）' },
 			});
 		if (r.dirty > 0) chips.createSpan({ cls: 'sm-chip is-dirty', text: `未提交 ${r.dirty}` });
+		// 最新 Release 徽标（来自发版历史缓存；点击管理最近 Release）
+		const latestRel = ((this.plugin.settings.release || {}).history || {})[r.path];
+		if (r.state !== 'off' && latestRel && latestRel.latest) {
+			const rl = latestRel.latest;
+			const chip = chips.createSpan({
+				cls: 'sm-chip is-release' + (rl.prerelease ? ' is-pre' : ''),
+				text: `⬆ ${rl.tag}${rl.prerelease ? ' · 预发布' : ''}${rl.date ? ' · ' + rl.date : ''}`,
+			});
+			chip.title = `最新发版：${rl.tag}${rl.prerelease ? '（预发布）' : ''}\n${rl.url || ''}\n点击管理最近 Release（补传附件 / 改说明 / 删除）`;
+			chip.onclick = (evt) => {
+				evt.stopPropagation();
+				if (this.acting || this.plugin.setupBusy) return;
+				new ReleaseManageModal(this, r).open();
+			};
+		}
 
 		row.createDiv({ cls: 'sm-meta', text: this.metaText(r) });
 
@@ -1805,6 +4043,19 @@ class SubmoduleManagerView extends ItemView {
 			const bPush = actions.createEl('button', { text: '推送' });
 			bPush.title = 'git push（无上游分支时自动建立跟踪）';
 			bPush.onclick = () => this.act(r, 'push');
+			/* 发版：打 tag、建 Release 并上传交付物（附件、交付文档走远端 Release，不进 git）。
+			 * 只在挂载且处于分支上时可用；分离头指针下禁用并说明原因。 */
+			const canRelease = r.branch && r.branch !== 'HEAD' && r.branch !== '?';
+			const bRel = actions.createEl('button', { text: '发版' });
+			bRel.title = canRelease
+				? '打 tag、建 Release 并上传交付物（Word / PDF / PPT 等）'
+				: '分离头指针（detached HEAD）下不能发版：tag 不属于任何分支，请先「切回分支」';
+			bRel.disabled = !canRelease;
+			bRel.onclick = () => {
+				if (!canRelease) return;
+				if (this.acting || this.plugin.setupBusy || this.loading) return;
+				new ReleaseModal(this, r).open();
+			};
 			actions.createEl('button', { text: r.webUrl ? '管理远端' : '配置远端' }).onclick = () => this.wizard('remote', r.path);
 		}
 	}
@@ -2392,8 +4643,13 @@ module.exports = class SubmoduleManagerPlugin extends Plugin {
 	async onload() {
 		const loaded = (await this.loadData()) || {};
 		this.settings = Object.assign({}, DEFAULT_SETTINGS, loaded);
-		// openWith 是嵌套对象：浅合并会被旧版本存档整块替换，这里逐一补默认值
+		// openWith / release 是嵌套对象：浅合并会被旧版本存档整块替换，这里逐一补默认值
 		this.settings.openWith = Object.assign({}, DEFAULT_SETTINGS.openWith, loaded.openWith || {});
+		this.settings.release = Object.assign({}, DEFAULT_SETTINGS.release, loaded.release || {});
+		this.settings.release.giteaSites = Object.assign({}, loaded.release && loaded.release.giteaSites);
+		this.settings.release.history = Object.assign({}, loaded.release && loaded.release.history);
+		this._sessionTokens = {}; // 令牌的会话内缓存（内存，不落盘）
+		this._ghToken = null;
 		this._repoRoot = null;
 
 		this.registerView(VIEW_TYPE, (leaf) => new SubmoduleManagerView(leaf, this));
@@ -2441,6 +4697,29 @@ module.exports = class SubmoduleManagerPlugin extends Plugin {
 		return new SetupGit(this.gitBinary(), this.app.vault.adapter.basePath);
 	}
 
+	/* 发版令牌：会话缓存 → 设置里解密；GitHub 再优先尝试本机 gh CLI。
+	 * 令牌只在内存与加密存档之间流转，任何日志/Notice/报错都经 redactSecrets 抹除。 */
+	setSessionToken(kind, value) {
+		if (!this._sessionTokens) this._sessionTokens = {};
+		if (value !== undefined) this._sessionTokens[kind] = value;
+		return this._sessionTokens[kind] || '';
+	}
+
+	resolveGiteaToken() {
+		return this.setSessionToken('gitea') || decryptSecret(this.settings.release.giteaTokenEnc) || '';
+	}
+
+	async resolveGithubToken() {
+		const session = this.setSessionToken('github');
+		if (session) return session;
+		if (this._ghToken === null) this._ghToken = await probeGhToken();
+		if (this._ghToken) {
+			this.setSessionToken('github', this._ghToken);
+			return this._ghToken;
+		}
+		return decryptSecret(this.settings.release.githubTokenEnc) || '';
+	}
+
 	async detectRepoRoot() {
 		const state = await this.setup().location();
 		this._repoRoot = state.root || null;
@@ -2472,4 +4751,45 @@ module.exports = class SubmoduleManagerPlugin extends Plugin {
 };
 
 // 供测试脚本在隔离环境中调用内部逻辑
-module.exports.__internals = { SetupModal, parseCustomOpeners, OPEN_APPS, normalizeRepoUrl, parseStatus, SetupGit, validRemote, displayRemote, redactGit, SubmoduleManagerView };
+module.exports.__internals = {
+	SetupModal,
+	parseCustomOpeners,
+	OPEN_APPS,
+	normalizeRepoUrl,
+	parseStatus,
+	SetupGit,
+	validRemote,
+	displayRemote,
+	redactGit,
+	SubmoduleManagerView,
+	// 发版模块
+	humanSize,
+	resultSize,
+	globToRegExp,
+	isExcludedRel,
+	parseGlobs,
+	buildMultipartParts,
+	redactSecrets,
+	encryptSecret,
+	decryptSecret,
+	parseReleaseTarget,
+	makeAdapter,
+	GiteaAdapter,
+	GithubAdapter,
+	ReleaseAdapter,
+	classifyTags,
+	suggestVersions,
+	nextDateTag,
+	dateStamp,
+	validateTagName,
+	swapVersionInName,
+	uploadNameFor,
+	checksumsFileName,
+	buildChecksumsText,
+	scanWorkspace,
+	DOC_EXTS,
+	fileExt,
+	ReleaseGit,
+	ReleaseModal,
+	ReleaseManageModal,
+};
