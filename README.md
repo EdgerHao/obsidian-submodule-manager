@@ -234,12 +234,13 @@ flowchart TB
 
 - 面板用 `git rev-parse --show-toplevel` 核对宝库根目录，通过 `git submodule status --recursive` 读取子库清单。
 - 向导在本机调用 Git，连接测试、推送和远端核验会访问用户选定的服务器。无遥测。
-- 运行 `node --test test/setup.test.js test/release.test.js` 验证建仓、推送与发版逻辑。测试使用临时 Git 仓库和本地 bare 远端，需 Node.js、Git 和 POSIX shell。
+- 运行 `node --test test/*.test.js` 验证建仓、推送、操作收尾与发版逻辑。测试使用临时 Git 仓库和本地 bare 远端，需 Node.js、Git 和 POSIX shell。
 
 ## 版本历史
 
 | 版本 | 内容 |
 | --- | --- |
+| [v1.7.5](https://github.com/EdgerHao/obsidian-submodule-manager/releases/tag/v1.7.5) | 修复弹窗取消或校验提前返回后顶部「正在执行…」横条残留、按钮不恢复的问题（#22） |
 | [v1.7.4](https://github.com/EdgerHao/obsidian-submodule-manager/releases/tag/v1.7.4) | 「发版」：面板内打 tag、写说明、勾选交付物上传 Release（Gitea / GitHub，预发布与草稿、中断续传、附件补传与删除） |
 | [v1.5.0](https://github.com/EdgerHao/obsidian-submodule-manager/releases/tag/v1.5.0) | 「打开」支持外部软件：VS Code / Cursor / Orca（CLI 适配）/ Warp / 自定义命令 |
 | [v1.4.0](https://github.com/EdgerHao/obsidian-submodule-manager/releases/tag/v1.4.0) | 汇总行点击筛选；子仓库名称点击打开远端网页 |

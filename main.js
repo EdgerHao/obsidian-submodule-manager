@@ -559,11 +559,38 @@ class SMSettingTab extends PluginSettingTab {
 	}
 }
 
-/* ---------------- 确认对话框（Obsidian 原生 Modal） ---------------- */
+/* ---------------- 确认/输入对话框（Obsidian 原生 Modal，统一收尾防残留忙碌态） ---------------- */
 
-class ConfirmModal extends Modal {
-	constructor(app, title, body, onOk, okLabel) {
+class ActionModal extends Modal {
+	constructor(app, onCancel) {
 		super(app);
+		this.onCancel = typeof onCancel === 'function' ? onCancel : null;
+		this.settled = false;
+	}
+
+	confirm(fn) {
+		if (this.settled) return;
+		this.settled = true;
+		this.close();
+		try {
+			if (typeof fn === 'function') fn();
+		} catch (e) {
+			if (this.onCancel) this.onCancel();
+			throw e;
+		}
+	}
+
+	onClose() {
+		if (this.settled) return;
+		this.settled = true;
+		if (this.contentEl && typeof this.contentEl.empty === 'function') this.contentEl.empty();
+		if (this.onCancel) this.onCancel();
+	}
+}
+
+class ConfirmModal extends ActionModal {
+	constructor(app, title, body, onOk, okLabel, onCancel) {
+		super(app, onCancel);
 		this.titleText = title;
 		this.bodyText = body;
 		this.onOk = onOk;
@@ -579,18 +606,15 @@ class ConfirmModal extends Modal {
 		btns.createEl('button', { text: '取消' }).onclick = () => this.close();
 		btns
 			.createEl('button', { text: this.okLabel, cls: 'mod-warning' })
-			.onclick = () => {
-				this.close();
-				this.onOk();
-			};
+			.onclick = () => this.confirm(() => this.onOk && this.onOk());
 	}
 }
 
 /* ---------------- 提交备注输入框（必填，空备注禁止提交） ---------------- */
 
-class CommitModal extends Modal {
-	constructor(app, name, dirty, onSubmit) {
-		super(app);
+class CommitModal extends ActionModal {
+	constructor(app, name, dirty, onSubmit, onCancel) {
+		super(app, onCancel);
 		this.name = name;         // 子仓库短名（标题用）
 		this.dirty = dirty;       // 未提交改动条数
 		this.onSubmit = onSubmit; // (message) => void
@@ -611,8 +635,7 @@ class CommitModal extends Modal {
 		btnOk.onclick = () => {
 			const msg = ta.value.trim();
 			if (!msg) return;
-			this.close();
-			this.onSubmit(msg);
+			this.confirm(() => this.onSubmit(msg));
 		};
 		ta.addEventListener('input', () => {
 			btnOk.disabled = !ta.value.trim();
@@ -620,15 +643,17 @@ class CommitModal extends Modal {
 		ta.addEventListener('keydown', (evt) => {
 			if ((evt.ctrlKey || evt.metaKey) && evt.key === 'Enter' && ta.value.trim()) btnOk.onclick();
 		});
-		setTimeout(() => ta.focus(), 50);
+		setTimeout(() => {
+			if (!this.settled) ta.focus();
+		}, 50);
 	}
 }
 
 /* ---------------- 父库指针更新弹窗（说明可留空=只暂存） ---------------- */
 
-class PointerModal extends Modal {
-	constructor(app, name, oldSha, newSha, dirty, initial, onSubmit) {
-		super(app);
+class PointerModal extends ActionModal {
+	constructor(app, name, oldSha, newSha, dirty, initial, onSubmit, onCancel) {
+		super(app, onCancel);
 		this.name = name;         // 子仓库短名
 		this.oldSha = oldSha;     // 父库记录的旧指针
 		this.newSha = newSha;     // 子仓库当前 HEAD
@@ -660,13 +685,13 @@ class PointerModal extends Modal {
 		const btnOk = btns.createEl('button', { text: '确认更新', cls: 'mod-cta' });
 		btnOk.onclick = () => {
 			const msg = ta.value.trim();
-			this.close();
-			this.onSubmit(msg);
+			this.confirm(() => this.onSubmit(msg));
 		};
 		ta.addEventListener('keydown', (evt) => {
 			if ((evt.ctrlKey || evt.metaKey) && evt.key === 'Enter') btnOk.onclick();
 		});
 		setTimeout(() => {
+			if (this.settled) return;
 			ta.focus();
 			ta.select();
 		}, 50);
@@ -675,9 +700,9 @@ class PointerModal extends Modal {
 
 /* ---------------- 分支选择弹窗（detached HEAD 恢复时多分支挑选） ---------------- */
 
-class BranchPickModal extends Modal {
-	constructor(app, name, branches, onPick) {
-		super(app);
+class BranchPickModal extends ActionModal {
+	constructor(app, name, branches, onPick, onCancel) {
+		super(app, onCancel);
 		this.name = name;         // 子仓库短名
 		this.branches = branches; // 可选分支名列表
 		this.onPick = onPick;     // (branch) => void
@@ -696,8 +721,7 @@ class BranchPickModal extends Modal {
 		btns.createEl('button', { text: '切回分支', cls: 'mod-cta' }).onclick = () => {
 			const v = sel.value;
 			if (!v) return;
-			this.close();
-			this.onPick(v);
+			this.confirm(() => this.onPick(v));
 		};
 	}
 }
@@ -4228,28 +4252,68 @@ class SubmoduleManagerView extends ItemView {
 			new Notice(`Orca 打开失败：${errMsg(first, firstData)}`, 10000);
 			return;
 		}
-		const self = this;
-		new ConfirmModal(
-			this.app,
-			'在 Orca 中注册并打开',
-			`Orca 中尚未注册该目录：\n${abs}\n\n点击「注册并打开」将执行 orca repo add（--kind git）注册它，随后在新窗口打开。该目录会出现在 Orca 的项目列表里，不需要时可在 Orca 中移除。`,
-			async () => {
-				const add = await runOrca(['repo', 'add', '--path', abs, '--kind', 'git', '--json'], 20000);
-				const addData = parseJson(add);
-				if ((addData && addData.ok === false) || (!add.ok && !addData)) {
-					new Notice(`orca repo add 失败：${errMsg(add, addData)}`.trim(), 10000);
-					return;
-				}
-				const open = await runOrca(['open', '--new-window', '--worktree', 'path:' + abs, '--json'], 30000);
-				const openData = parseJson(open);
-				if (!openData || openData.ok === false) {
-					new Notice(`Orca 打开失败：${errMsg(open, openData)}`, 10000);
-					return;
-				}
-				new Notice(`已在 Orca 注册并打开：${shortName(abs)}`, 6000);
-			},
-			'注册并打开'
-		).open();
+		await new Promise((resolve, reject) => {
+			let settled = false;
+			const done = (err) => {
+				if (settled) return;
+				settled = true;
+				if (err) reject(err);
+				else resolve();
+			};
+			const modal = new ConfirmModal(
+				this.app,
+				'在 Orca 中注册并打开',
+				`Orca 中尚未注册该目录：\n${abs}\n\n点击「注册并打开」将执行 orca repo add（--kind git）注册它，随后在新窗口打开。该目录会出现在 Orca 的项目列表里，不需要时可在 Orca 中移除。`,
+				async () => {
+					try {
+						const add = await runOrca(['repo', 'add', '--path', abs, '--kind', 'git', '--json'], 20000);
+						const addData = parseJson(add);
+						if ((addData && addData.ok === false) || (!add.ok && !addData)) {
+							new Notice(`orca repo add 失败：${errMsg(add, addData)}`.trim(), 10000);
+							return;
+						}
+						const open = await runOrca(['open', '--new-window', '--worktree', 'path:' + abs, '--json'], 30000);
+						const openData = parseJson(open);
+						if (!openData || openData.ok === false) {
+							new Notice(`Orca 打开失败：${errMsg(open, openData)}`, 10000);
+							return;
+						}
+						new Notice(`已在 Orca 注册并打开：${shortName(abs)}`, 6000);
+					} finally {
+						done();
+					}
+				},
+				'注册并打开',
+				() => done()
+			);
+			try {
+				modal.open();
+			} catch (e) {
+				done(e);
+			}
+		});
+	}
+
+	notifyObsidianGit() {
+		try {
+			const og = this.app.plugins && this.app.plugins.plugins && this.app.plugins.plugins['obsidian-git'];
+			if (og && typeof og.refresh === 'function') og.refresh();
+		} catch (e) { /* 联动失败不影响主流程 */ }
+	}
+
+	/* 统一收尾：复位 acting 后立即重绘清掉横条并恢复按钮，再按需刷新面板与联动插件 */
+	async finishAct(opts = {}) {
+		const { refresh = true, notifyGit = true } = opts;
+		this.acting = null;
+		try {
+			this.render();
+		} catch (e) { /* 视图已卸载等极端情况不阻断清理 */ }
+		if (refresh) {
+			try {
+				await this.refresh();
+			} catch (e) { /* refresh 内部已兜底，此处防止未捕获拒绝 */ }
+		}
+		if (notifyGit) this.notifyObsidianGit();
 	}
 
 	async actAll(rows, op) {
@@ -4273,6 +4337,9 @@ class SubmoduleManagerView extends ItemView {
 		this.acting = { op, path: r.path };
 		this.render();
 		if (!silent) new Notice(`正在${this.actLabel(op)}：${shortName(r.path)}`);
+
+		let handedOff = false;
+		const handOff = () => { handedOff = true; };
 
 		try {
 			if (r.state !== 'off' && (op === 'hide' || op === 'purge')) {
@@ -4328,32 +4395,34 @@ class SubmoduleManagerView extends ItemView {
 					return;
 				}
 				const self = this;
-				new CommitModal(this.app, shortName(r.path), dirtyNow, async (msg) => {
-					self.acting = { op: 'commit', path: r.path };
-					self.render();
-					try {
-						const add = await git(['-C', abs, 'add', '-A']);
-						if (!add.ok) {
-							self.noticeErr('暂存改动', add);
-							return;
+				new CommitModal(
+					this.app,
+					shortName(r.path),
+					dirtyNow,
+					async (msg) => {
+						try {
+							self.acting = { op: 'commit', path: r.path };
+							self.render();
+							const add = await git(['-C', abs, 'add', '-A']);
+							if (!add.ok) {
+								self.noticeErr('暂存改动', add);
+								return;
+							}
+							const cm = await git(['-C', abs, 'commit', '-m', msg]);
+							if (!cm.ok) {
+								// 典型失败：子仓库未配置 user.name / user.email，git 报错原文会给出指引
+								self.noticeErr('提交', cm);
+								return;
+							}
+							const head = await git(['-C', abs, 'rev-parse', '--short', 'HEAD']);
+							new Notice(`已提交：${shortName(r.path)} @ ${head.ok ? head.out : '?'}`, 6000);
+						} finally {
+							await self.finishAct();
 						}
-						const cm = await git(['-C', abs, 'commit', '-m', msg]);
-						if (!cm.ok) {
-							// 典型失败：子仓库未配置 user.name / user.email，git 报错原文会给出指引
-							self.noticeErr('提交', cm);
-							return;
-						}
-						const head = await git(['-C', abs, 'rev-parse', '--short', 'HEAD']);
-						new Notice(`已提交：${shortName(r.path)} @ ${head.ok ? head.out : '?'}`, 6000);
-					} finally {
-						self.acting = null;
-					}
-					await self.refresh();
-					try {
-						const og = self.app.plugins && self.app.plugins.plugins && self.app.plugins.plugins['obsidian-git'];
-						if (og && typeof og.refresh === 'function') og.refresh();
-					} catch (e) { /* 联动失败不影响主流程 */ }
-				}).open();
+					},
+					() => self.finishAct({ notifyGit: false })
+				).open();
+				handOff();
 				return; // 后续收尾由 Modal 回调自行完成
 			} else if (op === 'updateptr') {
 				/* 前进方向：把父库记录的 gitlink 指针更新为子仓库当前 HEAD。
@@ -4403,6 +4472,12 @@ class SubmoduleManagerView extends ItemView {
 				}
 
 				const self = this;
+				let cleaned = false;
+				const cancelAct = () => {
+					if (cleaned) return;
+					cleaned = true;
+					return self.finishAct({ notifyGit: false });
+				};
 				const openPointerModal = () => {
 					new PointerModal(
 						self.app,
@@ -4412,9 +4487,11 @@ class SubmoduleManagerView extends ItemView {
 						r.dirty,
 						`更新子仓库指针：${shortName(r.path)} @ ${shortSha(newSha)}`,
 						async (msg) => {
-							self.acting = { op: 'updateptr', path: r.path };
-							self.render();
+							if (cleaned) return;
+							cleaned = true;
 							try {
+								self.acting = { op: 'updateptr', path: r.path };
+								self.render();
 								const mod = self.rootModules.find((m) => m.path === r.path);
 								if (mod && isLocalSource(mod.url)) {
 									try { await self.plugin.setup().keepLocalVersion(r.path, mod.url, newSha); }
@@ -4450,14 +4527,10 @@ class SubmoduleManagerView extends ItemView {
 									);
 								}
 							} finally {
-								self.acting = null;
+								await self.finishAct();
 							}
-							await self.refresh();
-							try {
-								const og = self.app.plugins && self.app.plugins.plugins && self.app.plugins.plugins['obsidian-git'];
-								if (og && typeof og.refresh === 'function') og.refresh();
-							} catch (e) { /* 联动失败不影响主流程 */ }
-						}
+						},
+						cancelAct
 					).open();
 				};
 
@@ -4467,28 +4540,24 @@ class SubmoduleManagerView extends ItemView {
 						'子仓库提交尚未推送',
 						`${shortName(r.path)} 的当前提交 ${shortSha(newSha)}（分支 ${branch}）尚未推送到远端：${upDetail}。\n\n若此时更新父库指针，父库将指向远端不存在的提交，其他人克隆父库时可能拉取不到这个子仓库版本。\n\n建议先「推送」再更新指针。仍要继续吗？`,
 						openPointerModal,
-						'仍然更新'
+						'仍然更新',
+						cancelAct
 					).open();
+					handOff();
 					return;
 				}
 				openPointerModal();
+				handOff();
 				return; // 后续收尾由 Modal 回调自行完成
 			} else if (op === 'checkoutbranch') {
 				/* detached HEAD 恢复出口：只在分离头指针时出现（对齐父库指针 / 初始化后）。
 				 * 目标分支按优先级：reflog 最近切出的本地分支 → 唯一本地分支 → 弹窗选本地分支
 				 * → 本地无分支时从远端分支创建跟踪分支。普通 checkout，不 reset --hard。 */
-				const finish = async () => {
-					await this.refresh();
-					try {
-						const og = this.app.plugins && this.app.plugins.plugins && this.app.plugins.plugins['obsidian-git'];
-						if (og && typeof og.refresh === 'function') og.refresh();
-					} catch (e) { /* 联动失败不影响主流程 */ }
-				};
 				const self = this;
 				const doCheckout = async (branchName) => {
-					self.acting = { op: 'checkoutbranch', path: r.path };
-					self.render();
 					try {
+						self.acting = { op: 'checkoutbranch', path: r.path };
+						self.render();
 						const res = await self.plugin.git(['-C', abs, 'checkout', branchName]);
 						if (!res.ok) {
 							self.noticeErr(`切回分支 ${branchName}`, res);
@@ -4496,9 +4565,8 @@ class SubmoduleManagerView extends ItemView {
 						}
 						new Notice(`已切回分支：${shortName(r.path)} → ${branchName}`, 6000);
 					} finally {
-						self.acting = null;
+						await self.finishAct();
 					}
-					await finish();
 				};
 
 				const bList = await git(['-C', abs, 'for-each-ref', '--format=%(refname:short)', 'refs/heads']);
@@ -4520,7 +4588,14 @@ class SubmoduleManagerView extends ItemView {
 				if (!target && localBranches.length === 1) target = localBranches[0];
 				// ③ 多本地分支 → 弹窗选择
 				if (!target && localBranches.length > 1) {
-					new BranchPickModal(this.app, shortName(r.path), localBranches, (b) => doCheckout(b)).open();
+					new BranchPickModal(
+						this.app,
+						shortName(r.path),
+						localBranches,
+						(b) => doCheckout(b),
+						() => this.finishAct({ notifyGit: false })
+					).open();
+					handOff();
 					return;
 				}
 				// ④ 本地无分支 → 从远端分支创建本地跟踪分支（git checkout <name> 会 DWIM 建跟踪）
@@ -4533,18 +4608,27 @@ class SubmoduleManagerView extends ItemView {
 						return;
 					}
 					if (candidates.length === 1) {
+						handOff();
 						await doCheckout(candidates[0]);
 						return;
 					}
-					new BranchPickModal(this.app, shortName(r.path), candidates, (b) => doCheckout(b)).open();
+					new BranchPickModal(
+						this.app,
+						shortName(r.path),
+						candidates,
+						(b) => doCheckout(b),
+						() => this.finishAct({ notifyGit: false })
+					).open();
+					handOff();
 					return;
 				}
 				if (!target) {
 					new Notice(`无法确定 ${shortName(r.path)} 要切回的分支，请在子仓库里手动 checkout。`, 6000);
 					return;
 				}
+				handOff();
 				await doCheckout(target);
-				return; // doCheckout 内部已刷新
+				return; // doCheckout 内部已收尾
 			} else if (op === 'align') {
 				if (r.dirty > 0) {
 					new Notice(`${shortName(r.path)} 有 ${r.dirty} 条未提交改动，请先提交或处理后再对齐（已中止，避免丢失）。`, 6000);
@@ -4623,9 +4707,9 @@ class SubmoduleManagerView extends ItemView {
 						`\n\n父仓库中的记录（.gitmodules 与锁定指针）保持不变，面板仍会显示"未初始化"，随时可重新初始化拉取。\n恢复需要联网从远端重新克隆（私有 Gitea 需 Tailscale 在线）。` +
 						`\n\n已通过安全检查：无 stash 暂存、当前 HEAD 在远端分支上。`,
 					async () => {
-						self.acting = { op: 'purge', path: r.path };
-						self.render();
 						try {
+							self.acting = { op: 'purge', path: r.path };
+							self.render();
 							if (r.state !== 'off') {
 								const routeP = self.routeFor(r.path);
 								const res = await self.plugin.git(['submodule', 'deinit', '-f', '--', routeP.pathspec], routeP.cwdAbs);
@@ -4648,18 +4732,13 @@ class SubmoduleManagerView extends ItemView {
 							}
 							new Notice(`已深度移除：${shortName(r.path)}（磁盘空间已释放，恢复需联网重新克隆）`, 6000);
 						} finally {
-							self.acting = null;
-						}
-						await self.refresh();
-						try {
-							const og = self.app.plugins && self.app.plugins.plugins && self.app.plugins.plugins['obsidian-git'];
-							if (og && typeof og.refresh === 'function') og.refresh();
-						} catch (e) {
-							/* 联动失败不影响主流程 */
+							await self.finishAct();
 						}
 					},
-					'确认深度移除'
+					'确认深度移除',
+					() => self.finishAct({ notifyGit: false })
 				).open();
+				handOff();
 				return; // 后续收尾由 Modal 回调自行完成
 			} else if (op === 'open' || op.indexOf('openwith:') === 0) {
 				if (!fs.existsSync(abs)) {
@@ -4674,15 +4753,8 @@ class SubmoduleManagerView extends ItemView {
 				}
 			}
 		} finally {
-			this.acting = null;
+			if (!handedOff) await this.finishAct();
 		}
-
-		await this.refresh();
-		// 通知 obsidian-git（若在运行）尽快刷新其状态栏/源代码面板
-		try {
-			const og = this.app.plugins && this.app.plugins.plugins && this.app.plugins.plugins['obsidian-git'];
-			if (og && typeof og.refresh === 'function') og.refresh();
-		} catch (e) { /* 联动失败不影响主流程 */ }
 	}
 }
 
@@ -4849,6 +4921,11 @@ module.exports = class SubmoduleManagerPlugin extends Plugin {
 
 // 供测试脚本在隔离环境中调用内部逻辑
 module.exports.__internals = {
+	ActionModal,
+	ConfirmModal,
+	CommitModal,
+	PointerModal,
+	BranchPickModal,
 	SetupModal,
 	parseCustomOpeners,
 	OPEN_APPS,
