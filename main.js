@@ -3164,6 +3164,7 @@ class ReleaseModal extends Modal {
 				prerelease: this.mode === 'pre',
 			});
 			if (!patched.ok) throw new Error('切换发布状态失败：' + this.adapter.errText(patched, 'HTTP ' + patched.status));
+			fDone(`已按「${RELEASE_MODES[this.mode]}」定稿`, 'is-ok');
 
 			// 6) 核对：重取 Release，比对附件大小（GitHub 元数据带 sha256 时一并比对）
 			const verify = await this.adapter.getReleaseByTag(tag).catch(() => ({ ok: false }));
@@ -3237,7 +3238,6 @@ class ReleaseModal extends Modal {
 				const url = this.adapter.releaseUrl(verify.ok ? verify.json : release);
 				if (url) openInBrowser(url);
 			};
-			this.setProgress('完成');
 		} catch (e) {
 			// 失败：Release 停在草稿，记录续传信息（tag、Release id、已传附件名）；
 			// 已建的草稿对象留在 _pendingRelease / this.draft，本次会话点「重试」直接续用
