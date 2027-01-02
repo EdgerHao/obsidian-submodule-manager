@@ -457,13 +457,19 @@ class SMSettingTab extends PluginSettingTab {
 			const r = await a.whoAmI().catch((e) => ({ ok: false, err: String(e && e.message) }));
 			new Notice(r.ok ? `连接成功：${r.login}（GitHub）` : '连接失败：' + r.err, r.ok ? 5000 : 9000);
 		};
-		const tokenField = (key, name, desc, testFn) => {
-			new Setting(containerEl)
+		const tokenField = (key, kind, name, baseDesc, testFn) => {
+			const stateText = () => {
+				if (!canEncryptSecret()) return baseDesc + '\n当前状态：本机不支持加密存储，令牌只能在本次会话内使用（重启后需重新输入）。';
+				return this.plugin.settings.release[key]
+					? baseDesc + '\n当前状态：已加密保存 ✓（按平台存一份，所有子仓库发版共用；输入新令牌回车即替换）'
+					: baseDesc + '\n当前状态：未保存。粘贴令牌回车即用系统密钥加密保存。';
+			};
+			const setting = new Setting(containerEl)
 				.setName(name)
-				.setDesc(desc)
+				.setDesc(stateText())
 				.addText((t) => {
 					t.inputEl.type = 'password';
-					t.setPlaceholder(canEncryptSecret() ? '粘贴令牌，回车即加密保存' : '本机不支持加密，令牌只在会话内有效');
+					t.setPlaceholder('粘贴令牌，回车即加密保存');
 					t.onChange(async (v) => {
 						const val = v.trim();
 						if (!val) return;
@@ -472,11 +478,13 @@ class SMSettingTab extends PluginSettingTab {
 							this.plugin.settings.release[key] = enc;
 							await this.plugin.saveSettings();
 							t.setValue('');
-							new Notice('令牌已加密保存（系统密钥）。');
+							setting.setDesc(stateText());
+							new Notice('令牌已加密保存（系统密钥）：按平台存一份，该平台所有子仓库发版共用。');
 						} else {
+							setting.setDesc(stateText());
 							new Notice('本机不支持加密存储：令牌只保留在本次会话，重启 Obsidian 后需重新输入。');
 						}
-						this.plugin.setSessionToken(key === 'githubTokenEnc' ? 'github' : 'gitea', val);
+						this.plugin.setSessionToken(kind, val);
 					});
 				})
 				.addButton((b) => b.setButtonText('测试连接').onClick(() => testFn()))
@@ -484,19 +492,22 @@ class SMSettingTab extends PluginSettingTab {
 					b.setIcon('eraser').setTooltip('清除已保存的令牌').onClick(async () => {
 						this.plugin.settings.release[key] = '';
 						await this.plugin.saveSettings();
-						this.plugin.setSessionToken(key === 'githubTokenEnc' ? 'github' : 'gitea', '');
+						this.plugin.setSessionToken(kind, '');
+						setting.setDesc(stateText());
 						new Notice('已清除保存的令牌。');
 					})
 				);
 		};
 		tokenField(
 			'giteaTokenEnc',
+			'gitea',
 			'Gitea 访问令牌',
-			'用于建 Release、上传附件和读取实例附件限制（推 tag 仍走 git 自己的凭据）。令牌需要该仓库的读写权限；保存时用系统密钥（safeStorage）加密，绝不明文落盘。',
+			'用于建 Release、上传附件和读取实例附件限制（推 tag 仍走 git 自己的凭据）。一个令牌按平台存一份，该 Gitea 站点上所有子仓库发版共用，无需按仓库配置；需要账号对仓库的读写权限。保存时用系统密钥（safeStorage）加密，绝不明文落盘。',
 			testGitea
 		);
 		tokenField(
 			'githubTokenEnc',
+			'github',
 			'GitHub 访问令牌',
 			'优先使用本机已登录的 gh CLI（gh auth login），无需在此保存；没有 gh 时才用这里的令牌。',
 			testGithub
@@ -2672,10 +2683,14 @@ class ReleaseModal extends Modal {
 				this.app.setting.open();
 				this.app.setting.openTabById(this.plugin.manifest.id);
 			};
-			const input = area.createEl('input', { type: 'password', attr: { placeholder: '粘贴访问令牌（仅本次会话）', autocomplete: 'off' } });
+			const input = area.createEl('input', { type: 'password', attr: { placeholder: '粘贴访问令牌', autocomplete: 'off' } });
 			const remember = area.createEl('label', { cls: 'sm-rel-remember' });
 			const cb = remember.createEl('input', { type: 'checkbox' });
-			remember.createSpan({ text: canEncryptSecret() ? '记住（系统密钥加密）' : '记住（本机不支持加密，将只保存在本次会话）' });
+			if (canEncryptSecret()) cb.checked = true; // 默认记住：令牌按平台存一份，所有子仓库发版共用
+			remember.createSpan({
+				text: canEncryptSecret() ? '记住（系统密钥加密，所有子仓库共用）' : '记住（本机不支持加密，将只保存在本次会话）',
+				attr: { title: '令牌按平台保存一份：Gitea 一个、GitHub 一个，该平台上所有子仓库发版共用，无需按仓库配置' },
+			});
 			area.createEl('button', { text: '保存并测试', cls: 'mod-cta' }).onclick = async () => {
 				const v = input.value.trim();
 				if (!v) {
