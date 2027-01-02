@@ -75,6 +75,7 @@
 
 - **看得清**：状态徽章（已挂载 / 指针漂移 / 已隐藏 / 未初始化 / 未提交 N 条）；顶部汇总行可点击筛选，子仓库多时一键定位；指针对比（`本地 abc1234 ≠ 父库 e456789`）；点名称直接打开远端仓库网页
 - **管得住**：初始化并拉取（支持递归嵌套）、拉取更新（`--ff-only`）、提交（备注必填弹窗）、推送（无 upstream 自动建跟踪）、更新父库指针（前进）、对齐父库指针（回退）、切回分支（detached 态恢复）
+- **发得出去**：「发版」= 打 tag + 建 Release + 上传交付物（Word / PDF / PPT / 图件 zip 等），Gitea 与 GitHub 双平台，详见下文
 - **收得起**：隐藏 = 自动 stash 未提交改动 + `deinit`，释放磁盘、停止索引，git 数据留本地；取消隐藏**离线秒级恢复**；深度移除 = 彻底删除 `.git/modules` 数据，三重安全检查后才放行
 - **联得上**：obsidian-git 事件联动自动刷新；「打开」可选 VS Code / Cursor / Orca / Warp / 自定义命令直达外部工具；嵌套子仓库自动路由
 
@@ -113,6 +114,28 @@ flowchart LR
 ```
 
 「更新父库指针」之所以是独立按钮而不是自动做：父仓库的 commit 可能还混着别人的改动、别的章节指针，什么时候提交、提交说明写什么，应该由你决定（也可以留空只暂存，回头自己提交）。
+
+### 发版：交付物挂 Release，git 只管源稿
+
+子仓库卡片点「发版」，不离开 Obsidian 完成整条发版链路：
+
+```mermaid
+flowchart LR
+    A["发版前检查<br>分支 / 未提交 / 未推送 / 平台连接"] --> B["选版本<br>按仓库已有写法建议，可手输"]
+    B --> C["勾附件<br>工作区全量清单（含忽略与未跟踪）<br>默认带出上一版清单"]
+    C --> D["写标题与说明<br>插入提交列表 / 载入上一版说明"]
+    D --> E["正式 / 预发布 / 草稿"]
+    E --> F["推 tag → 建草稿 Release<br>→ 逐个上传（带进度）"]
+    F --> G["核对大小 → 输出链接<br>一键复制回报"]
+```
+
+- **版本建议沿用仓库已有写法**：语义版本给 patch / minor / major 三个候选（带不带 `v` 跟随习惯），日期型撞名自动加 `-rN`；任何时候可手输，非法字符即时提示
+- **不覆盖**：远端已有同名 tag 且已有正式 Release 时提示换版本号；只有 tag 没有 Release 时可以补建
+- **附件多选**：列出工作区全部文件并标 git 状态；Word 临时文件等默认排除；超过实例单文件上限（读取 Gitea 实例设置）的文件上传前拦下
+- **续传**：上传中断时 Release 停留在草稿，重新发版输入同一版本号即续传，已传附件按名跳过；预发布和草稿不会显示为「最新发版」徽标
+- **两端一致**：平台从远端地址自动识别，差异收在适配层；GitHub 优先使用本机 `gh` CLI 登录态，没有时用设置里的令牌；Gitea 使用访问令牌（系统密钥加密保存，绝不明文落盘）
+- **发版之后**：卡片显示最新 Release 徽标（版本 / 日期 / 预发布标记），点击可补传附件、改标题说明、删除 Release（tag 可保留）
+- **令牌安全**：令牌只走内存与 `safeStorage` 加密存档，任何日志、Notice、报错信息都会先脱敏
 
 ---
 
@@ -191,6 +214,11 @@ flowchart TB
 | 外部打开方式 | 前 4 项开，Warp 关 | 「打开」菜单出现哪些项：文件管理器 / VS Code / Cursor / Warp / Orca；未安装的应用自动隐藏 |
 | orca 可执行文件路径 | 空（自动探测） | 留空按 `/usr/local/bin/orca`、`/opt/homebrew/bin/orca` 顺序探测 |
 | 自定义打开命令 | 空 | 每行 `显示名\|可执行文件\|参数…`，`{path}` 占位；参数数组直接 spawn 不经 shell，中文 / 空格路径安全 |
+| Gitea 访问令牌 | 空 | 建 Release / 传附件用（推 tag 仍走 git 凭据）；`safeStorage` 加密保存，带「测试连接」 |
+| GitHub 访问令牌 | 空 | 优先用本机已登录的 `gh` CLI；没有 gh 时才需要令牌，同样加密保存 |
+| 版本建议偏好 | 语义版本 | 同仓库两种写法都存在时优先展示哪种；实际建议以仓库历史写法为准 |
+| 发版说明模板 | 空 | 新建发版时说明框的初始内容（Markdown） |
+| 默认排除的附件 | `~$*, *.pre.md` | 通配规则（支持 `* ?`），匹配文件名或相对路径 |
 
 ### 与 obsidian-git 插件的配合（可选，互不依赖）
 
@@ -205,12 +233,13 @@ flowchart TB
 
 - 面板用 `git rev-parse --show-toplevel` 核对宝库根目录，通过 `git submodule status --recursive` 读取子库清单。
 - 向导在本机调用 Git，连接测试、推送和远端核验会访问用户选定的服务器。无遥测。
-- 运行 `node --test test/setup.test.js` 验证建仓和推送流程。测试使用临时 Git 仓库和本地 SSH 替身，需 Node.js、Git 和 POSIX shell。
+- 运行 `node --test test/setup.test.js test/release.test.js` 验证建仓、推送与发版逻辑。测试使用临时 Git 仓库和本地 bare 远端，需 Node.js、Git 和 POSIX shell。
 
 ## 版本历史
 
 | 版本 | 内容 |
 | --- | --- |
+| [v1.7.0](https://github.com/EdgerHao/obsidian-submodule-manager/releases/tag/v1.7.0) | 「发版」：面板内打 tag、写说明、勾选交付物上传 Release（Gitea / GitHub，预发布与草稿、中断续传、附件补传与删除） |
 | [v1.5.0](https://github.com/EdgerHao/obsidian-submodule-manager/releases/tag/v1.5.0) | 「打开」支持外部软件：VS Code / Cursor / Orca（CLI 适配）/ Warp / 自定义命令 |
 | [v1.4.0](https://github.com/EdgerHao/obsidian-submodule-manager/releases/tag/v1.4.0) | 汇总行点击筛选；子仓库名称点击打开远端网页 |
 | [v1.3.0](https://github.com/EdgerHao/obsidian-submodule-manager/releases/tag/v1.3.0) | detached HEAD 态「切回分支」恢复按钮 |
